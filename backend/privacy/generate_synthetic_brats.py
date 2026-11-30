@@ -8,6 +8,7 @@ Tumour position and size are random per case; each modality gets a different
 contrast for each label, plus noise and a brain-shaped ellipsoid.
 
     python -m backend.privacy.generate_synthetic_brats --cases 12 --size 48 --out datasets/synthetic_brats
+    python -m backend.privacy.generate_synthetic_brats --naming brats2021 ...   # BraTS2021_xxxxx_flair.nii.gz, ET = 4
 """
 
 import argparse
@@ -48,18 +49,27 @@ def make_case(rng, size):
     return images, label
 
 
-def main(out: Path, cases: int, size: int, seed: int = 0):
+NAMES_2021 = {"t1c": "t1ce", "t1n": "t1", "t2f": "flair", "t2w": "t2"}
+
+
+def main(out: Path, cases: int, size: int, seed: int = 0, naming: str = "brats2023"):
     rng = np.random.default_rng(seed)
     out.mkdir(parents=True, exist_ok=True)
     for i in range(1, cases + 1):
-        pid = f"BraTS-GLI-{i:05d}-000"
-        d = out / pid
-        d.mkdir(exist_ok=True)
         images, label = make_case(rng, size)
         affine = np.eye(4)
-        nib.save(nib.Nifti1Image(label, affine), str(d / f"{pid}-seg.nii.gz"))
+        if naming == "brats2021":
+            pid, sep = f"BraTS2021_{i:05d}", "_"
+            label = np.where(label == 3, 4, label).astype(np.uint8)      # 2021 labels ET as 4
+            names = {m: NAMES_2021[m] for m in images}
+        else:
+            pid, sep = f"BraTS-GLI-{i:05d}-000", "-"
+            names = {m: m for m in images}
+        d = out / pid
+        d.mkdir(exist_ok=True)
+        nib.save(nib.Nifti1Image(label, affine), str(d / f"{pid}{sep}seg.nii.gz"))
         for m, img in images.items():
-            nib.save(nib.Nifti1Image(img, affine), str(d / f"{pid}-{m}.nii.gz"))
+            nib.save(nib.Nifti1Image(img, affine), str(d / f"{pid}{sep}{names[m]}.nii.gz"))
     print(f"Wrote {cases} synthetic cases of shape {label.shape} to {out}")
 
 
@@ -69,5 +79,6 @@ if __name__ == "__main__":
     ap.add_argument("--cases", type=int, default=12)
     ap.add_argument("--size", type=int, default=48)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--naming", choices=["brats2023", "brats2021"], default="brats2023")
     a = ap.parse_args()
-    main(a.out, a.cases, a.size, a.seed)
+    main(a.out, a.cases, a.size, a.seed, a.naming)

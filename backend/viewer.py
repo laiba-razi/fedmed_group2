@@ -1,7 +1,7 @@
 """
 FedMed - MRI viewer data: real validation volumes + real model predictions.
 
-For one held-out validation case this module
+For one held-out TEST case this module
   1. loads the 4 MRI modalities and the ground-truth segmentation,
   2. runs sliding-window inference with the centralized baseline checkpoint and
      the best federated global model (whichever exist),
@@ -30,17 +30,18 @@ class ViewerUnavailable(RuntimeError):
 
 
 def _pick_case(case_id: Optional[str]) -> dict:
-    from backend.federated.dataset import get_val_cases
+    """A held-out TEST case (never trained on or used for selection); val case if there is no test split."""
+    from backend.federated.dataset import get_test_cases, get_val_cases
     try:
-        cases = get_val_cases()
+        cases = get_test_cases() or get_val_cases()
     except FileNotFoundError as e:
         raise ViewerUnavailable(str(e))
     if not cases:
-        raise ViewerUnavailable("No validation cases found in the dataset.")
+        raise ViewerUnavailable("No held-out cases found in the dataset.")
     if case_id:
         match = [c for c in cases if c["case_id"] == case_id]
         if not match:
-            raise ViewerUnavailable(f"{case_id} is not a validation case.")
+            raise ViewerUnavailable(f"{case_id} is not a held-out case.")
         return match[0]
     return cases[0]
 

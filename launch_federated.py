@@ -7,7 +7,9 @@ Examples
     python launch_federated.py --he --dp --epsilon 3.2       # + Opacus DP-SGD
     python launch_federated.py --rounds 20 --epochs 2 --name fl_he_dp
 
-Metrics stream to logs/<name>.json (default logs/fl_metrics.json, which the dashboard reads).
+Metrics stream to logs/<name>.json and checkpoints go to checkpoints/<name>/ (defaults:
+logs/fl_metrics.json and checkpoints/, which the dashboard and viewer read).
+With several GPUs, --gpus N places hospital k on GPU k mod N.
 """
 
 import argparse
@@ -48,6 +50,7 @@ def build_env(args) -> dict:
     })
     if args.name:
         env["FEDMED_METRICS_FILE"] = str(PROJECT_ROOT / "logs" / f"{args.name}.json")
+        env["FEDMED_CHECKPOINT_DIR"] = str(PROJECT_ROOT / "checkpoints" / args.name)
     return env
 
 
@@ -66,10 +69,13 @@ def launch(args) -> int:
          "--min-evaluate-clients", str(args.min_fit)], cwd=PROJECT_ROOT, env=env))]
     time.sleep(args.server_wait)
     for i in range(args.clients):
+        client_env = dict(env)
+        if args.gpus > 1:
+            client_env["CUDA_VISIBLE_DEVICES"] = str(i % args.gpus)
         procs.append((f"hospital{i + 1}", subprocess.Popen(
             [sys.executable, "-m", "backend.federated.client", "--client-id", str(i),
              "--num-clients", str(args.clients), "--num-rounds", str(args.rounds), "--epochs", str(args.epochs)],
-            cwd=PROJECT_ROOT, env=env)))
+            cwd=PROJECT_ROOT, env=client_env)))
     try:
         codes = {name: p.wait() for name, p in procs}
     except KeyboardInterrupt:
@@ -99,7 +105,8 @@ def parse_args(argv=None):
     ap.add_argument("--epsilon", type=float, default=3.2, help="target DP epsilon over the whole run")
     ap.add_argument("--no-mtls", action="store_true", help="server-only TLS instead of mutual TLS")
     ap.add_argument("--address", default="127.0.0.1:8080")
-    ap.add_argument("--name", default=None, help="metrics file name under logs/ (default fl_metrics)")
+    ap.add_argument("--name", default=None, help="run name: logs/<name>.json + checkpoints/<name>/")
+    ap.add_argument("--gpus", type=int, default=1, help="spread hospitals over this many GPUs")
     ap.add_argument("--server-wait", type=float, default=5.0)
     return ap.parse_args(argv)
 

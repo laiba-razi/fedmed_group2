@@ -1,15 +1,19 @@
 """
-FedMed - BraTS 2023 data loading and hospital partitioning.
+FedMed - BraTS data loading, held-out test split and hospital partitioning.
 
-Each case folder holds <case>-{t1c,t1n,t2f,t2w}.nii(.gz) and <case>-seg.nii(.gz).
-The 4 modalities are stacked as input channels; labels are 0/1/2/3
-(BraTS 2021-style label 4 is mapped to 3 automatically).
+Both BraTS layouts are read (the 1,251 BraTS 2021 training cases are the same
+patients as the BraTS 2023 adult-glioma training set, renamed):
+  BraTS 2023: <case>/<case>-{t1c,t1n,t2f,t2w,seg}.nii.gz      labels 0/1/2/3
+  BraTS 2021: <case>/<case>_{t1ce,t1,flair,t2,seg}.nii.gz     labels 0/1/2/4
+Input channels are always ordered T1-contrast, T1-native, T2-FLAIR, T2; label 4 -> 3.
 
 Splits are deterministic (seed 42) and identical for federated and centralized runs:
-  all cases -> (optional MAX_CASES subset) -> disjoint hospital partitions
-  -> 80/20 train/val inside each hospital.
-The centralized baseline trains on the union of the hospitals' train splits and is
-validated on the union of their val splits, so the comparison is like-for-like.
+  all cases -> (optional MAX_CASES subset)
+            -> TEST split (held out: never trained on, never used for model selection)
+            -> remaining cases partitioned across hospitals
+            -> 80/20 train/val inside each hospital (val = model selection).
+The centralized baseline trains on the union of the hospitals' train splits and
+selects on the union of their val splits; every model is finally scored on TEST.
 """
 
 from pathlib import Path
@@ -40,12 +44,20 @@ from backend.federated.config import (
     NUM_CLIENTS,
     NUM_WORKERS,
     RANDOM_SEED,
+    TEST_FRACTION,
 )
 
 
 # ============================================================
 # Discovery
 # ============================================================
+
+# file-name suffix for each input channel / the label, per BraTS release
+NAMING = {
+    "brats2023": {"t1c": "-t1c", "t1n": "-t1n", "t2f": "-t2f", "t2w": "-t2w", "seg": "-seg"},
+    "brats2021": {"t1c": "_t1ce", "t1n": "_t1", "t2f": "_flair", "t2w": "_t2", "seg": "_seg"},
+}
+
 
 def find_file(folder: Path, filename: str):
     for ext in (".nii.gz", ".nii"):
@@ -55,21 +67,29 @@ def find_file(folder: Path, filename: str):
     return None
 
 
+def _case_files(patient_dir: Path):
+    pid = patient_dir.name
+    for naming in NAMING.values():
+        images = [find_file(patient_dir, f"{pid}{naming[m]}") for m in MODALITIES]
+        label = find_file(patient_dir, f"{pid}{naming['seg']}")
+        if all(images) and label:
+            return images, label
+    return None
+
+
 def get_patient_files(root: Path = None, max_cases: int = None) -> List[dict]:
     """List complete cases as MONAI dicts {"image": [4 paths], "label": path, "case_id": str}."""
     root = Path(root or DATASET_ROOT)
     max_cases = MAX_CASES if max_cases is None else max_cases
     if not root.exists():
         raise FileNotFoundError(
-            f"Dataset folder not found: {root}. Set FEDMED_DATASET_ROOT to the extracted BraTS 2023 folder."
+            f"Dataset folder not found: {root}. Set FEDMED_DATASET_ROOT to the folder holding the BraTS case folders."
         )
     patients = []
     for patient_dir in sorted(p for p in root.iterdir() if p.is_dir()):
-        pid = patient_dir.name
-        images = [find_file(patient_dir, f"{pid}-{m}") for m in MODALITIES]
-        label = find_file(patient_dir, f"{pid}-seg")
-        if all(images) and label:
-            patients.append({"image": images, "label": label, "case_id": pid})
+        found = _case_files(patient_dir)
+        if found:
+            patients.append({"image": found[0], "label": found[1], "case_id": patient_dir.name})
 
     if max_cases and max_cases < len(patients):
         g = torch.Generator().manual_seed(RANDOM_SEED)
@@ -126,11 +146,34 @@ def partition_dataset(data: list, client_id: int, num_clients: int = 3, seed: in
     return [data[i] for i in shuffled[start:end]]
 
 
+def split_test(patients: list, test_fraction: float = TEST_FRACTION, seed: int = RANDOM_SEED) -> Tuple[list, list]:
+    """(pool for the hospitals, held-out test cases). The test cases belong to no hospital."""
+    n_test = int(round(test_fraction * len(patients))) if test_fraction > 0 else 0
+    if n_test and len(patients) - n_test < 2:
+        n_test = 0
+    g = torch.Generator().manual_seed(seed + 1000)
+    order = torch.randperm(len(patients), generator=g).tolist()
+    test = sorted(order[:n_test])
+    pool = sorted(order[n_test:])
+    return [patients[i] for i in pool], [patients[i] for i in test]
+
+
+def get_test_cases(seed: int = RANDOM_SEED) -> list:
+    return split_test(get_patient_files(), seed=seed)[1]
+
+
+def get_test_dataloader(num_workers: int = NUM_WORKERS):
+    cases = get_test_cases()
+    ds = CacheDataset(data=cases, transform=get_val_transforms(), cache_rate=0.0, num_workers=num_workers)
+    return DataLoader(ds, batch_size=1, shuffle=False, num_workers=num_workers)
+
+
 def split_client(client_id: int, num_clients: int = NUM_CLIENTS, seed: int = RANDOM_SEED,
                  patients: list = None) -> Tuple[list, list]:
-    """(train_cases, val_cases) for one hospital: 80/20 split of its partition."""
+    """(train_cases, val_cases) for one hospital: 80/20 split of its partition of the non-test pool."""
     patients = get_patient_files() if patients is None else patients
-    cases = partition_dataset(patients, client_id, num_clients, seed=seed)
+    pool, _ = split_test(patients, seed=seed)
+    cases = partition_dataset(pool, client_id, num_clients, seed=seed)
     n_train = max(1, int(0.8 * len(cases))) if len(cases) > 1 else len(cases)
     g = torch.Generator().manual_seed(seed + client_id)
     order = torch.randperm(len(cases), generator=g).tolist()

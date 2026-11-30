@@ -18,9 +18,13 @@ bash backend/privacy/generate_certs.sh 3
 
 ## 2. Data
 
-BraTS 2023 adult glioma (GLI) training set: 1,251 cases, each with `-t1c`, `-t1n`, `-t2f`, `-t2w`
-and `-seg` NIfTI files. Download it from Synapse after registering for the challenge (or attach a
-Kaggle dataset that mirrors it), then point FedMed at the folder that contains the case folders:
+Either release works. The 1,251 BraTS 2021 training cases are the same patients as the BraTS 2023
+adult-glioma (GLI) training set, renamed:
+- BraTS 2023: `<case>/<case>-{t1c,t1n,t2f,t2w,seg}.nii.gz`, labels 0/1/2/3
+- BraTS 2021: `<case>/<case>_{t1ce,t1,flair,t2,seg}.nii.gz`, labels 0/1/2/4 (4 is mapped to 3)
+
+On Kaggle, the notebook unpacks the "BRaTS 2021 Task 1" dataset (3 tar files) for you.
+Elsewhere, point FedMed at the folder that contains the case folders:
 
 ```bash
 export FEDMED_DATASET_ROOT=/kaggle/input/<brats-2023-gli>/<folder with BraTS-GLI-xxxxx-xxx dirs>
@@ -42,6 +46,9 @@ Whatever you choose, **state it when you report the result** (e.g. "300-case sub
 
 ## 4. Runs (same budget for all four)
 
+15% of the cases are held out as a TEST set before the hospitals get their data. Models are selected
+on validation (best epoch / round) and scored once on TEST at the end.
+
 Use rounds × local epochs = centralized epochs, so the comparison is fair.
 
 ```bash
@@ -49,8 +56,11 @@ python -m backend.federated.centralized --epochs 20
 python launch_federated.py --rounds 20 --name fl_plain
 python launch_federated.py --rounds 20 --he --name fl_he
 python launch_federated.py --rounds 20 --he --dp --epsilon 3.2 --name fl_he_dp
+python -m backend.federated.evaluate_test --runs fl_plain fl_he fl_he_dp   # -> logs/test_results.json
 cp logs/fl_he.json logs/fl_metrics.json      # the dashboard reads logs/fl_metrics.json
+cp checkpoints/fl_he/best_model.pth checkpoints/best_model.pth   # the viewer reads this
 ```
+Each named run keeps its checkpoints in `checkpoints/<name>/`.
 
 The launcher generates the CKKS keys (`backend/privacy/.keys/`, git-ignored) and checks the certificates.
 Training stops early if you interrupt it; the round log is written after every round, so partial

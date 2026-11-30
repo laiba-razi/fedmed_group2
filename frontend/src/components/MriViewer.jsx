@@ -97,7 +97,7 @@ export default function MriViewer() {
           </div>
           <h1 className="text-3xl sm:text-4xl font-extrabold text-silver-gradient">3D MRI Viewer & Model Comparison</h1>
           <p className="text-slate-400 text-sm">
-            A held-out validation case: real MRI slices with the radiologist's labels and each model's sliding-window prediction.
+            A held-out test case (never seen in training): real MRI slices with the radiologist's labels and each model's sliding-window prediction.
           </p>
         </div>
         <div className="px-4 py-2 rounded-xl bg-slate-900 border border-slate-800 text-xs font-mono text-slate-300 flex items-center gap-2">

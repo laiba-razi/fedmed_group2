@@ -40,6 +40,8 @@ DATASET_ROOT = Path(_env("FEDMED_DATASET_ROOT", str(PROJECT_ROOT / "datasets" / 
 # Use only the first N cases (after a seeded shuffle). 0 = all 1,251 cases.
 MAX_CASES = _env_int("FEDMED_MAX_CASES", 0)
 MODALITIES = ["t1c", "t1n", "t2f", "t2w"]
+# Fraction of cases held out as a TEST set: no hospital trains or selects models on them.
+TEST_FRACTION = _env_float("FEDMED_TEST_FRACTION", 0.15)
 
 # BraTS 2023 GLI labels: 0 background, 1 NETC (necrotic core), 2 SNFH (edema), 3 ET (enhancing)
 # Evaluation regions (BraTS standard): WT = 1+2+3, TC = 1+3, ET = 3
