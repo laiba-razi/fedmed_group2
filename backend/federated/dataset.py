@@ -164,7 +164,7 @@ def get_test_cases(seed: int = RANDOM_SEED) -> list:
 
 def get_test_dataloader(num_workers: int = NUM_WORKERS):
     cases = get_test_cases()
-    ds = CacheDataset(data=cases, transform=get_val_transforms(), cache_rate=0.0, num_workers=num_workers)
+    ds = CacheDataset(data=cases, transform=get_val_transforms(), cache_rate=0.0, num_workers=1)
     return DataLoader(ds, batch_size=1, shuffle=False, num_workers=num_workers)
 
 
@@ -181,10 +181,12 @@ def split_client(client_id: int, num_clients: int = NUM_CLIENTS, seed: int = RAN
 
 
 def _loaders(train_data, val_data, batch_size, num_workers):
+    # Caching runs in ONE thread: multi-threaded caching occasionally collapsed the 4 stacked
+    # modalities into 1 channel (race in image loading). DataLoader workers stay parallel.
     train_ds = CacheDataset(data=train_data, transform=get_train_transforms(),
-                            cache_rate=CACHE_RATE, num_workers=num_workers)
+                            cache_rate=CACHE_RATE, num_workers=1)
     val_ds = CacheDataset(data=val_data, transform=get_val_transforms(),
-                          cache_rate=CACHE_RATE, num_workers=num_workers)
+                          cache_rate=CACHE_RATE, num_workers=1)
     train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, num_workers=num_workers)
     val_loader = DataLoader(val_ds, batch_size=1, shuffle=False, num_workers=num_workers)
     return train_loader, val_loader
