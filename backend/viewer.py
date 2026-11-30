@@ -87,7 +87,22 @@ def _build_cache(case: dict, cache_path: Path) -> None:
     np.savez_compressed(cache_path, **arrays)
 
 
+def _load_cached_only(case_id: Optional[str]) -> dict:
+    """No dataset on this machine (e.g. results downloaded from Kaggle): use a pre-rendered case."""
+    cached = sorted(CACHE_DIR.glob("*.npz")) if CACHE_DIR.exists() else []
+    if case_id:
+        cached = [p for p in cached if p.stem == case_id]
+    if not cached:
+        raise ViewerUnavailable("No dataset found and no pre-rendered case in logs/viewer_cache/. "
+                                "Set FEDMED_DATASET_ROOT, or unzip fedmed_results.zip from the Kaggle run.")
+    data = dict(np.load(cached[0]))
+    data["case_id"] = cached[0].stem
+    return data
+
+
 def load_case(case_id: Optional[str] = None) -> dict:
+    if not C.DATASET_ROOT.exists():
+        return _load_cached_only(case_id)
     case = _pick_case(case_id)
     cache_path = CACHE_DIR / f"{case['case_id']}.npz"
     newest_ckpt = max((p.stat().st_mtime for p in MODELS.values() if p.exists()), default=0)
