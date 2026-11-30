@@ -1,64 +1,43 @@
 """
-FedMed - 3D U-Net Model
+FedMed - 3D U-Net (MONAI) for 4-class BraTS segmentation.
 """
 
 import torch
-
 from monai.networks.nets import UNet
 
 from backend.federated.config import (
     IMAGE_SIZE,
     IN_CHANNELS,
+    MODEL_CHANNELS,
+    MODEL_STRIDES,
+    NUM_RES_UNITS,
     OUT_CHANNELS,
+    RANDOM_SEED,
 )
 
 
-def create_model():
-    """
-    Create a 3D U-Net model for BraTS segmentation.
-    """
+def create_model(seed: int = RANDOM_SEED) -> torch.nn.Module:
+    """3D U-Net with residual units and instance norm (MONAI defaults).
 
-    model = UNet(
+    Seeded so that every hospital and the server start from identical weights.
+    """
+    torch.manual_seed(seed)
+    return UNet(
         spatial_dims=3,
         in_channels=IN_CHANNELS,
         out_channels=OUT_CHANNELS,
-        channels=(16, 32, 64, 128, 256),
-        strides=(2, 2, 2, 2),
-        num_res_units=2,
+        channels=MODEL_CHANNELS,
+        strides=MODEL_STRIDES,
+        num_res_units=NUM_RES_UNITS,
     )
 
-    return model
+
+def count_parameters(model: torch.nn.Module) -> int:
+    return sum(p.numel() for p in model.parameters())
 
 
 if __name__ == "__main__":
-
     model = create_model()
-
-    x = torch.randn(
-        1,
-        IN_CHANNELS,
-        *IMAGE_SIZE,
-    )
-
-    y = model(x)
-
-    print("=" * 50)
-    print("3D U-Net Validation")
-    print("=" * 50)
-
-    print(f"Input Shape  : {x.shape}")
-    print(f"Output Shape : {y.shape}")
-
-    total_params = sum(
-        p.numel()
-        for p in model.parameters()
-    )
-
-    trainable_params = sum(
-        p.numel()
-        for p in model.parameters()
-        if p.requires_grad
-    )
-
-    print(f"Total Parameters     : {total_params:,}")
-    print(f"Trainable Parameters : {trainable_params:,}")
+    x = torch.randn(1, IN_CHANNELS, *IMAGE_SIZE)
+    print(f"Input {tuple(x.shape)} -> output {tuple(model(x).shape)}")
+    print(f"Parameters: {count_parameters(model):,}")

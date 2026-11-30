@@ -1,56 +1,33 @@
-# Test 1: TLS Secure Communication
+# Test: mutual TLS on the Flower gRPC channel
 
-This test demonstrates that the Flower gRPC server enforces TLS encryption and physically rejects any client that attempts to connect using plaintext or an unverified certificate.
+Flower's legacy `start_server(certificates=...)` creates server credentials with
+`require_client_auth=False`, which is **one-way TLS**: clients check the server, but
+any client that trusts the CA can join. FedMed turns this into **mutual TLS**
+(`backend/federated/mtls.py`): the server requires every hospital to present a
+certificate signed by the FedMed CA, and each hospital attaches its own key + cert.
 
-## 1. Environment Setup
-Before running the test, ensure your virtual environment is active and dependencies are installed.
-
-```bash
-# Activate your Python virtual environment (Linux/macOS)
-source .venv/bin/activate
-
-# Install required dependencies
-pip install -r requirements.txt
-```
-
-## 2. Start the Secure Server
-In **Terminal 1**, start the central Flower server. The server is configured to load the TLS certificates from `backend/privacy/.certs/`.
+## Automated tests
 
 ```bash
-python -m backend.federated.server
+python -m pytest test_federated.py -k MutualTLS -v
 ```
 
-You should see logs indicating that the `gRPC server running (5 rounds), SSL is enabled`.
+| Test | Client presents | Expected | gRPC handshake error on the server |
+|---|---|---|---|
+| `test_hospital_with_ca_signed_cert_connects` | hospital cert signed by FedMed CA | connects | none |
+| `test_client_without_certificate_is_refused` | no certificate | refused | `PEER_DID_NOT_RETURN_A_CERTIFICATE` |
+| `test_client_with_foreign_ca_certificate_is_refused` | self-signed cert from another CA | refused | `CERTIFICATE_VERIFY_FAILED` |
+| `test_plaintext_client_is_refused` | no TLS at all | refused | `WRONG_VERSION_NUMBER` |
 
-## 3. The "Rogue Client" Test
-To prove that unauthorized, unencrypted access is blocked, we will attempt to launch a client that does not provide the `root_certificates` for the TLS handshake.
+## Manual demo
 
-In **Terminal 2**, create a temporary python script (e.g., `rogue_client.py`) with the following content:
-
-```python
-import flwr as fl
-
-# A standard NumPyClient
-class DummyClient(fl.client.NumPyClient):
-    pass
-
-# Attempt to connect to the secure server WITHOUT TLS certificates
-fl.client.start_numpy_client(
-    server_address="127.0.0.1:8080",
-    client=DummyClient()
-)
-```
-
-Run the rogue client:
 ```bash
-python rogue_client.py
+backend/privacy/generate_certs.sh 3          # CA + server cert + hospital1..3 client certs
+python -m backend.federated.server           # terminal 1 (logs "mTLS enabled")
+python rogue_client.py                       # terminal 2: trusts the CA but has no client cert
 ```
 
-## 4. Verification
-- **Client Output**: The rogue client will immediately crash with a `grpc._channel._MultiThreadedRendezvous: StatusCode.UNAVAILABLE` error, stating `Socket closed`.
-- **Server Output**: Check **Terminal 1**. The server will log a TLS handshake failure, proving the connection was actively refused:
-  ```text
-  Handshake failed with error SSL_ERROR_SSL: error:100000f7:SSL routines:OPENSSL_internal:WRONG_VERSION_NUMBER: Invalid certificate verification context
-  ```
+The rogue client is refused during the TLS handshake and never reaches the
+federated round. Real hospitals connect with `python -m backend.federated.client --client-id 0`.
 
-This confirms that the federated network enforces strict TLS encryption, guaranteeing patient data privacy during transmission.
+Keys live in `backend/privacy/.certs/`, which is git-ignored. The CA key should be kept offline in a real deployment.

@@ -159,8 +159,8 @@ export default function LandingPage({ setActiveTab }) {
               {/* Mockup Metrics Footer */}
               <div className="grid grid-cols-2 gap-3 pt-1 text-xs">
                 <div className="p-3 rounded-lg bg-slate-900/90 border border-slate-800 space-y-1">
-                  <div className="text-slate-400 text-[11px]">Model Confidence</div>
-                  <div className="text-emerald-400 font-mono font-bold text-base">99.4% Accurate</div>
+                  <div className="text-slate-400 text-[11px]">Evaluation</div>
+                  <div className="text-emerald-400 font-mono font-bold text-base">BraTS WT/TC/ET Dice</div>
                 </div>
                 <div className="p-3 rounded-lg bg-slate-900/90 border border-slate-800 space-y-1">
                   <div className="text-slate-400 text-[11px]">Cloud Data Shared</div>
@@ -344,7 +344,7 @@ export default function LandingPage({ setActiveTab }) {
                   <span>High Model Accuracy</span>
                 </div>
                 <p className="text-slate-300 text-xs leading-relaxed">
-                  Proven 73.5%+ Dice score accuracy supporting Brain, Spine, and Cardiac MRI scans.
+                  Brain-tumour segmentation scored with the BraTS protocol: sliding-window inference and Dice on WT, TC and ET, compared against a centralized baseline.
                 </p>
               </div>
 
@@ -384,27 +384,27 @@ export default function LandingPage({ setActiveTab }) {
             <div className="space-y-2 border-b border-slate-800 pb-5">
               <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-slate-900 border border-slate-700 text-xs text-slate-300">
                 <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-                <span>Clinical Trust & Compliance</span>
+                <span>Privacy by Design</span>
               </div>
               <h2 className="text-2xl sm:text-3xl font-bold text-silver-gradient">
-                Validated by Lead Radiologists
+                Built for Privacy-Sensitive Hospitals
               </h2>
             </div>
 
             {/* Concise Testimonial Quote & Compliance Pills */}
             <div className="space-y-4 text-xs sm:text-sm">
               <div className="p-4 rounded-xl bg-slate-900/90 border border-slate-800 space-y-2">
-                <p className="text-slate-300 text-xs italic leading-relaxed">
-                  "FedMed allowed our neuroradiology department to collaborate internationally on brain tumor scans without violating hospital privacy laws."
+                <p className="text-slate-300 text-xs leading-relaxed">
+                  Scans never leave a hospital. Model updates travel over mutual TLS, are encrypted with CKKS so the server can only add them, and can be trained with DP-SGD for a formal (ε, δ) guarantee.
                 </p>
                 <div className="text-[11px] font-bold text-slate-400">
-                  — Dr. Aris Thorne, MD • St. Jude Medical
+                  Research prototype: not a certified medical device
                 </div>
               </div>
 
               {/* Compliance Pills Bar */}
               <div className="flex flex-wrap gap-2 pt-1">
-                {['HIPAA Ready', 'GDPR Compliant', 'ISO 27001', 'FDA Software Standard'].map((badge, idx) => (
+                {['Data minimisation', 'Mutual TLS', 'CKKS encrypted aggregation', 'Differential privacy'].map((badge, idx) => (
                   <span 
                     key={idx}
                     className="px-3 py-1 rounded-lg bg-emerald-950/60 border border-emerald-800/60 text-[11px] font-mono text-emerald-300"

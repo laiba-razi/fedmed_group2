@@ -84,3 +84,9 @@ project_report.pdf
 project_ppt.pdf
 *.pdf
 
+
+# ===============================
+# Secrets: TLS keys/certs and CKKS key material (regenerate locally)
+# ===============================
+backend/privacy/.certs/
+backend/privacy/.keys/

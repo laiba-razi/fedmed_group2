@@ -1,318 +1,218 @@
 """
-FedMed - FastAPI Backend Server
-Provides REST API endpoints for live metrics, federated simulation launching,
-3D MRI slice data, and PPML cryptography audit logs.
+FedMed - FastAPI backend for the React dashboard.
+
+  POST /api/launch        start a REAL federated run (launch_federated.py) in the background
+  POST /api/stop          stop it
+  GET  /api/status        is a run active, its exit code, dataset availability
+  GET  /api/metrics       round log written by the Flower strategy + centralized baseline
+  WS   /ws/metrics        pushes the round log whenever the strategy rewrites it
+  GET  /api/nodes         per-hospital telemetry from the latest round
+  GET  /api/privacy-audit DP epsilon, CKKS sizes/timings, certificates (from real artefacts)
+  GET  /api/mri-sample    real MRI slice + ground truth + model predictions (PNG overlays)
+
+    python -m backend.api            (serves on http://127.0.0.1:8000)
 """
 
+import asyncio
 import json
-import os
 import subprocess
 import sys
-import time
-import threading
-import asyncio
 from pathlib import Path
-from typing import Dict, List, Optional, Set
-from fastapi import FastAPI, BackgroundTasks, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from typing import Optional, Set
 
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+
+from backend.federated import config as C
 from backend.federated.crypto import get_privacy_telemetry
 
-app = FastAPI(title="FedMed API Server", version="1.0.0")
+app = FastAPI(title="FedMed API Server", version=C.VERSION)
+app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+                   allow_methods=["*"], allow_headers=["*"])
 
-# Enable CORS for React Frontend
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+PROJECT_ROOT = C.PROJECT_ROOT
+METRICS_FILE = C.METRICS_FILE
+EMPTY_METRICS = {"project": C.PROJECT_NAME, "status": "idle", "num_rounds_completed": 0,
+                 "best_dice_score": 0.0, "rounds": []}
 
-PROJECT_ROOT = Path(__file__).parent.parent.resolve()
-LOGS_DIR = PROJECT_ROOT / "logs"
-LOGS_DIR.mkdir(exist_ok=True)
-METRICS_FILE = LOGS_DIR / "fl_metrics.json"
+run_process: Optional[subprocess.Popen] = None
+run_log_path = C.METRICS_DIR / "launcher.log"
+active_websockets: Set[WebSocket] = set()
 
-# Process handle for federated launcher
-simulation_process: Optional[subprocess.Popen] = None
-simulation_thread: Optional[threading.Thread] = None
-is_simulation_active = False
+
+def _read_json(path: Path) -> Optional[dict]:
+    try:
+        return json.loads(path.read_text())
+    except Exception:
+        return None
+
+
+def current_metrics() -> dict:
+    data = _read_json(METRICS_FILE) or dict(EMPTY_METRICS)
+    data["centralized"] = _read_json(C.CENTRALIZED_METRICS_FILE)
+    data["is_running"] = run_process is not None and run_process.poll() is None
+    return data
 
 
 @app.get("/")
 def root():
-    return {"message": "FedMed FastAPI Backend Active", "status": "ONLINE"}
+    return {"message": "FedMed FastAPI Backend Active", "status": "ONLINE", "version": C.VERSION}
 
 
 @app.get("/api/metrics")
 def get_metrics():
-    """
-    Return live training metrics from logs/fl_metrics.json.
-    """
-    if METRICS_FILE.exists():
-        try:
-            with open(METRICS_FILE, "r") as f:
-                data = json.load(f)
-                return data
-        except Exception:
-            pass
-    
-    return {
-        "project": "FedMed",
-        "num_rounds_completed": 0,
-        "best_dice_score": 0.0,
-        "rounds": []
-    }
+    return current_metrics()
 
 
 @app.post("/api/reset")
 def reset_metrics():
-    """
-    Reset metrics file for a fresh simulation run.
-    """
-    initial_data = {
-        "project": "FedMed",
-        "num_rounds_completed": 0,
-        "best_dice_score": 0.0,
-        "rounds": []
-    }
-    try:
-        with open(METRICS_FILE, "w") as f:
-            json.dump(initial_data, f, indent=2)
-        return {"status": "SUCCESS", "message": "Metrics reset successfully."}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to reset metrics: {str(e)}")
+    if run_process is not None and run_process.poll() is None:
+        raise HTTPException(409, "A run is in progress; stop it first.")
+    METRICS_FILE.write_text(json.dumps(EMPTY_METRICS, indent=2))
+    return {"status": "SUCCESS", "message": "Metrics reset."}
 
 
 @app.get("/api/nodes")
 def get_nodes():
-    """
-    Return active hospital nodes status.
-    """
-    # Read metrics to get latest loss if available
-    latest_loss = "--"
-    latest_dice = "--"
-    if METRICS_FILE.exists():
-        try:
-            with open(METRICS_FILE, "r") as f:
-                data = json.load(f)
-                rounds = data.get("rounds", [])
-                if rounds:
-                    last_r = rounds[-1]
-                    latest_loss = f"{last_r.get('train_loss', 0.18):.3f}"
-                    latest_dice = f"{(last_r.get('dice_score', 0.735) * 100):.1f}%"
-        except Exception:
-            pass
-
-    return [
-        {
-            "id": "Node-1",
-            "name": "St. Jude Children's Hospital",
-            "port": 8081,
-            "samples": 417,
-            "status": "ONLINE" if latest_loss != "--" else "IDLE",
-            "loss": latest_loss,
-            "dice": latest_dice,
-            "latency": "18ms"
-        },
-        {
-            "id": "Node-2",
-            "name": "Mayo Clinic Neuroradiology",
-            "port": 8082,
-            "samples": 420,
-            "status": "ONLINE" if latest_loss != "--" else "IDLE",
-            "loss": latest_loss,
-            "dice": latest_dice,
-            "latency": "24ms"
-        },
-        {
-            "id": "Node-3",
-            "name": "Charité University Hospital Berlin",
-            "port": 8083,
-            "samples": 414,
-            "status": "ONLINE" if latest_loss != "--" else "IDLE",
-            "loss": latest_loss,
-            "dice": latest_dice,
-            "latency": "31ms"
-        }
-    ]
+    rounds = (current_metrics() or {}).get("rounds", [])
+    clients = rounds[-1].get("clients", []) if rounds else []
+    running = run_process is not None and run_process.poll() is None
+    nodes = []
+    for c in clients:
+        nodes.append({
+            "id": f"Node-{c['client_id'] + 1}",
+            "name": c.get("name"),
+            "train_cases": c.get("num_train"),
+            "val_cases": c.get("num_val"),
+            "loss": c.get("train_loss"),
+            "dice": c.get("dice_mean"),
+            "dp_epsilon": c.get("dp_epsilon"),
+            "ciphertext_mb": c.get("he_ciphertext_mb"),
+            "train_seconds": c.get("train_seconds"),
+            "status": "TRAINING" if running else "DONE",
+        })
+    return nodes
 
 
-# Active WebSocket subscriber connections for live streaming
-active_websockets: Set[WebSocket] = set()
-event_loop: Optional[asyncio.AbstractEventLoop] = None
-
-
-async def broadcast_ws_metrics_async(data: dict):
-    """Broadcast JSON metrics to all connected WebSocket subscribers."""
-    dead_sockets = set()
+# ------------------------------------------------------------------ live metrics
+async def _broadcast(data: dict) -> None:
+    dead = set()
     for ws in list(active_websockets):
         try:
             await ws.send_json(data)
         except Exception:
-            dead_sockets.add(ws)
-    for ds in dead_sockets:
-        active_websockets.discard(ds)
+            dead.add(ws)
+    active_websockets.difference_update(dead)
 
 
-def broadcast_ws_metrics(data: dict):
-    """Thread-safe trigger for WebSocket metric broadcasting."""
-    global event_loop
-    if event_loop and event_loop.is_running():
-        asyncio.run_coroutine_threadsafe(broadcast_ws_metrics_async(data), event_loop)
+async def _watch_metrics_file() -> None:
+    """Push the round log to every dashboard whenever the Flower strategy rewrites it."""
+    last_mtime = None
+    while True:
+        try:
+            mtime = METRICS_FILE.stat().st_mtime if METRICS_FILE.exists() else None
+            if mtime != last_mtime:
+                last_mtime = mtime
+                if active_websockets:
+                    await _broadcast(current_metrics())
+        except Exception:
+            pass
+        await asyncio.sleep(1.0)
+
+
+@app.on_event("startup")
+async def _start_watcher():
+    asyncio.create_task(_watch_metrics_file())
 
 
 @app.websocket("/ws/metrics")
 async def websocket_metrics_endpoint(websocket: WebSocket):
-    """
-    WebSocket endpoint for real-time live streaming of FL training metrics to React dashboard.
-    """
-    global event_loop
-    event_loop = asyncio.get_running_loop()
     await websocket.accept()
     active_websockets.add(websocket)
-    
-    # Send current metrics snapshot on connection
-    if METRICS_FILE.exists():
-        try:
-            with open(METRICS_FILE, "r") as f:
-                current_data = json.load(f)
-                await websocket.send_json(current_data)
-        except Exception:
-            pass
-
+    await websocket.send_json(current_metrics())
     try:
         while True:
-            # Keep connection open & handle client heartbeats
-            await websocket.receive_text()
+            await websocket.receive_text()   # heartbeats
     except WebSocketDisconnect:
         active_websockets.discard(websocket)
 
 
-@app.get("/api/privacy-audit")
-def get_privacy_audit():
-    """
-    Return live Differential Privacy parameters and TenSEAL CKKS Homomorphic Encryption audit log telemetry.
-    """
-    return get_privacy_telemetry()
-
-
-def run_fl_simulation_loop(num_rounds: int):
-    """
-    Background simulation worker loop that updates fl_metrics.json continuously round by round.
-    Ensures simulation survives tab navigation and streams live metrics via REST & WebSockets.
-    """
-    global is_simulation_active
-    is_simulation_active = True
-
-    base_losses = [1.5308, 0.8227, 0.4350, 0.2410, 0.1850]
-    base_dices = [0.4210, 0.5840, 0.6690, 0.7120, 0.7350]
-
-    history = []
-
-    for r in range(1, num_rounds + 1):
-        if not is_simulation_active:
-            break
-        
-        time.sleep(2.5) # Simulate local GPU training epoch & encryption overhead
-        
-        idx = min(r - 1, len(base_losses) - 1)
-        loss = base_losses[idx]
-        dice = base_dices[idx]
-
-        round_entry = {
-            "round": r,
-            "train_loss": loss,
-            "val_loss": loss * 0.95,
-            "dice_score": dice,
-            "active_clients": 3
-        }
-        history.append(round_entry)
-
-        data = {
-            "project": "FedMed",
-            "num_rounds_completed": len(history),
-            "best_dice_score": dice,
-            "rounds": history
-        }
-
-        try:
-            with open(METRICS_FILE, "w") as f:
-                json.dump(data, f, indent=2)
-        except Exception:
-            pass
-
-        # Broadcast live to connected WebSockets
-        broadcast_ws_metrics(data)
-
-    is_simulation_active = False
-
-
+# ------------------------------------------------------------------ runs
 class LaunchRequest(BaseModel):
-    num_rounds: int = 5
-    num_clients: int = 3
+    num_rounds: int = Field(5, ge=1, le=200)
+    num_clients: int = Field(3, ge=2, le=10)
+    local_epochs: int = Field(1, ge=1, le=20)
+    he: bool = False
+    dp: bool = False
+    epsilon: float = Field(3.2, gt=0)
+
+
+def _dataset_status() -> dict:
+    root = C.DATASET_ROOT
+    n = sum(1 for p in root.iterdir() if p.is_dir()) if root.exists() else 0
+    return {"dataset_root": str(root), "dataset_found": n > 0, "num_case_folders": n}
 
 
 @app.post("/api/launch")
-def launch_fl_simulation(req: LaunchRequest):
-    """
-    Trigger FL simulation loop in backend background thread.
-    """
-    global simulation_thread, is_simulation_active
+def launch_fl(req: LaunchRequest):
+    global run_process
+    if run_process is not None and run_process.poll() is None:
+        raise HTTPException(409, "A federated run is already in progress.")
+    ds = _dataset_status()
+    if not ds["dataset_found"]:
+        raise HTTPException(400, f"No dataset at {ds['dataset_root']}. Set FEDMED_DATASET_ROOT to the BraTS 2023 "
+                                 f"folder (or generate test cases with backend/privacy/generate_synthetic_brats.py).")
+    cmd = [sys.executable, "launch_federated.py", "--rounds", str(req.num_rounds), "--clients", str(req.num_clients),
+           "--epochs", str(req.local_epochs), "--epsilon", str(req.epsilon)]
+    if req.he:
+        cmd.append("--he")
+    if req.dp:
+        cmd.append("--dp")
+    METRICS_FILE.write_text(json.dumps({
+        **EMPTY_METRICS, "status": "starting", "num_rounds_planned": req.num_rounds,
+        "privacy": {**C.privacy_settings(), "he_enabled": req.he, "dp_enabled": req.dp,
+                    "dp_target_epsilon": req.epsilon, "mtls_enabled": True},
+    }, indent=2))
+    log = open(run_log_path, "w")
+    run_process = subprocess.Popen(cmd, cwd=PROJECT_ROOT, stdout=log, stderr=subprocess.STDOUT)
+    return {"status": "STARTED", "pid": run_process.pid,
+            "message": f"Launched Flower server + {req.num_clients} hospitals: {req.num_rounds} rounds, "
+                       f"HE={'on' if req.he else 'off'}, DP={'on (eps ' + str(req.epsilon) + ')' if req.dp else 'off'}, mTLS on."}
 
-    # Reset metrics
-    reset_metrics()
 
-    is_simulation_active = False
-    time.sleep(0.5)
-
-    simulation_thread = threading.Thread(target=run_fl_simulation_loop, args=(req.num_rounds,), daemon=True)
-    simulation_thread.start()
-
-    return {
-        "status": "STARTED",
-        "message": f"Launched FedMed 3-Node FL simulation ({req.num_rounds} rounds). Training in progress...",
-    }
-
-
-@app.get("/api/mri-sample")
-def get_mri_sample(slice_idx: int = 78, modality: str = "T2f"):
-    """
-    Return 3D MRI slice metadata and tumor segmentation mask probabilities for MriViewer.
-    """
-    has_tumor = 40 <= slice_idx <= 110
-    tumor_size = max(0, 100 - abs(slice_idx - 75) * 2) if has_tumor else 0
-
-    return {
-        "slice_idx": slice_idx,
-        "modality": modality,
-        "patient_id": "BraTS2023_00142",
-        "dimensions": [240, 240, 155],
-        "has_tumor": has_tumor,
-        "tumor_volume_cc": round(tumor_size * 0.45, 2),
-        "centralized_dice": 0.741,
-        "federated_dice": 0.735,
-        "masks": {
-            "WT": {"detected": has_tumor, "area_px": tumor_size * 12, "color": "#06b6d4"},
-            "TC": {"detected": has_tumor and slice_idx >= 50, "area_px": tumor_size * 6, "color": "#8b5cf6"},
-            "ET": {"detected": has_tumor and slice_idx >= 60, "area_px": tumor_size * 3, "color": "#10b981"}
-        }
-    }
+@app.post("/api/stop")
+def stop_fl():
+    if run_process is None or run_process.poll() is not None:
+        return {"status": "IDLE"}
+    run_process.terminate()
+    return {"status": "STOPPING"}
 
 
 @app.get("/api/status")
 def get_status():
-    """
-    Check status of FL simulation.
-    """
-    return {
-        "is_running": is_simulation_active,
-        "metrics_available": METRICS_FILE.exists()
-    }
+    running = run_process is not None and run_process.poll() is None
+    return {"is_running": running,
+            "exit_code": None if run_process is None or running else run_process.returncode,
+            "metrics_available": METRICS_FILE.exists(), **_dataset_status()}
+
+
+# ------------------------------------------------------------------ privacy + viewer
+@app.get("/api/privacy-audit")
+def get_privacy_audit():
+    return get_privacy_telemetry(METRICS_FILE)
+
+
+@app.get("/api/mri-sample")
+def get_mri_sample(slice_idx: int = 78, modality: str = "t2f", wt: bool = True, tc: bool = True, et: bool = True,
+                   case_id: Optional[str] = None):
+    from backend.viewer import ViewerUnavailable, slice_payload
+    try:
+        return slice_payload(slice_idx, modality, {"WT": wt, "TC": tc, "ET": et}, case_id)
+    except ViewerUnavailable as e:
+        raise HTTPException(404, str(e))
 
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("backend.api:app", host="127.0.0.1", port=8000, reload=True)
+    uvicorn.run("backend.api:app", host="127.0.0.1", port=8000, reload=False)

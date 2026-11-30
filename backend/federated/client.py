@@ -1,230 +1,225 @@
 """
-FedMed - Hospital Node Flower Client (FedMedClient)
-Role: Federated Learning Specialist
+FedMed - hospital node (Flower NumPyClient).
+
+Per round:
+  1. receive the global model: plaintext in round 1, otherwise the server's
+     homomorphic SUM of encrypted updates, which this hospital decrypts and
+     divides by the total sample count (FedAvg);
+  2. train locally (AdamW + DiceCE). With DP on, this is Opacus DP-SGD:
+     per-sample gradient clipping + Gaussian noise, with an RDP accountant that
+     tracks the epsilon spent across ALL rounds;
+  3. send back Enc(n_k * w_k) (HE on) or w_k (HE off);
+  4. evaluate the global model on the local validation split with
+     sliding-window inference and BraTS region Dice (WT/TC/ET).
 """
 
 import argparse
 import logging
+import time
+import warnings
 from typing import Dict, List, Tuple
 
 import flwr as fl
 import numpy as np
-from pathlib import Path
 import torch
 import torch.nn as nn
-from monai.data import decollate_batch
 
-from backend.federated.config import (
-    DEVICE,
-    LEARNING_RATE,
-    LOCAL_EPOCHS,
-    NUM_CLIENTS,
-    SERVER_ADDRESS,
-)
-from backend.federated.crypto import apply_differential_privacy, encrypt_parameters_ckks
+from backend.federated import config as C
 from backend.federated.dataset import get_client_dataloader
 from backend.federated.losses import get_loss_function
-from backend.federated.metrics import get_dice_metric, get_post_transforms
+from backend.federated.metrics import evaluate_model
 from backend.federated.model import create_model
 
-# Setup logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("FedMedClient")
 
 
 # ============================================================
-# Parameter Serialization Helpers
+# Parameter helpers
 # ============================================================
 
 def get_model_parameters(model: nn.Module) -> List[np.ndarray]:
-    """
-    Extract model state_dict parameters as a list of NumPy arrays for Flower.
-    """
-    return [val.cpu().numpy() for val in model.state_dict().values()]
+    return [val.detach().cpu().numpy() for val in model.state_dict().values()]
 
 
 def set_model_parameters(model: nn.Module, parameters: List[np.ndarray]) -> None:
-    """
-    Load a list of NumPy parameter arrays back into the PyTorch model state_dict.
-    """
-    params_dict = zip(model.state_dict().keys(), parameters)
-    state_dict = {key: torch.tensor(val) for key, val in params_dict}
-    model.load_state_dict(state_dict, strict=True)
+    state = model.state_dict()
+    if len(parameters) != len(state):
+        raise ValueError(f"Expected {len(state)} tensors, got {len(parameters)}")
+    new_state = {k: torch.as_tensor(np.asarray(v)).to(state[k].dtype) for k, v in zip(state.keys(), parameters)}
+    model.load_state_dict(new_state, strict=True)
 
 
 def unpack_batch(batch, device):
-    """
-    Safely unpack images and labels from DataLoader batch dict or list of dicts.
-    """
+    """MONAI patch sampling can yield a list of dicts; normalise to (images, labels)."""
     if isinstance(batch, list):
-        images = torch.cat([b["image"] for b in batch], dim=0).to(device)
-        labels = torch.cat([b["label"] for b in batch], dim=0).to(device)
+        images = torch.cat([b["image"] for b in batch], dim=0)
+        labels = torch.cat([b["label"] for b in batch], dim=0)
     elif isinstance(batch, dict):
-        images = batch["image"].to(device)
-        labels = batch["label"].to(device)
+        images, labels = batch["image"], batch["label"]
     else:
         raise TypeError(f"Unexpected batch type: {type(batch)}")
-    return images, labels
+    return images.to(device), labels.to(device)
 
 
 # ============================================================
-# FedMed Flower Client
+# Client
 # ============================================================
 
 class FedMedClient(fl.client.NumPyClient):
-    """
-    Flower client representing an isolated Hospital Node in the FedMed network.
-    Executes local training on its private dataset partition and reports weight updates.
-    """
 
-    def __init__(self, client_id: int = 0, num_clients: int = NUM_CLIENTS, local_epochs: int = LOCAL_EPOCHS):
+    def __init__(self, client_id: int = 0, num_clients: int = C.NUM_CLIENTS,
+                 local_epochs: int = C.LOCAL_EPOCHS, num_rounds: int = C.NUM_ROUNDS,
+                 he_enabled: bool = C.HE_ENABLED, dp_enabled: bool = C.DP_ENABLED):
         self.client_id = client_id
-        self.num_clients = num_clients
         self.local_epochs = local_epochs
+        self.device = torch.device(C.DEVICE if (C.DEVICE != "cuda" or torch.cuda.is_available()) else "cpu")
+        logger.info(f"Hospital {client_id + 1}/{num_clients} on {self.device} (HE={he_enabled}, DP={dp_enabled})")
 
-        # Select computing device
-        self.device = torch.device("cuda" if DEVICE == "cuda" and torch.cuda.is_available() else "cpu")
-        logger.info(f"Hospital Client {self.client_id + 1}/{self.num_clients} initialized on device: {self.device}")
-
-        # Reuse existing MONAI model, loss, and metrics
-        self.model = create_model().to(self.device)
+        self.model = create_model().to(self.device)          # plain nn.Module: weights live here
         self.loss_function = get_loss_function()
-        self.dice_metric = get_dice_metric()
-        self.post_pred, self.post_label = get_post_transforms()
+        self.train_loader, self.val_loader = get_client_dataloader(client_id=client_id, num_clients=num_clients)
+        self.num_train = len(self.train_loader.dataset)
+        self.num_val = len(self.val_loader.dataset)
+        self.templates = get_model_parameters(self.model)    # shapes/dtypes for HE unpacking
 
-        # Load private data partition for this hospital node
-        self.train_loader, self.val_loader = get_client_dataloader(
-            client_id=self.client_id,
-            num_clients=self.num_clients,
-        )
+        self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=C.LEARNING_RATE)
+        self.train_module = self.model
+        self.privacy_engine = None
+        if dp_enabled:
+            self._make_private(total_epochs=num_rounds * local_epochs)
+
+        self.he_ctx = None
+        if he_enabled:
+            from backend.federated import he
+            self.he = he
+            self.he_ctx = he.load_client_context()
+
+    # ---------------------------------------------------------------- DP
+    def _make_private(self, total_epochs: int) -> None:
+        from opacus import PrivacyEngine
+        from opacus.validators import ModuleValidator
+
+        errors = ModuleValidator.validate(self.model, strict=False)
+        if errors:
+            raise RuntimeError(f"Model is not DP-compatible: {errors}")
+        self.privacy_engine = PrivacyEngine(accountant="rdp")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            self.train_module, self.optimizer, self.train_loader = self.privacy_engine.make_private_with_epsilon(
+                module=self.model,
+                optimizer=self.optimizer,
+                data_loader=self.train_loader,
+                target_epsilon=C.DP_TARGET_EPSILON,
+                target_delta=C.DP_TARGET_DELTA,
+                epochs=total_epochs,
+                max_grad_norm=C.DP_MAX_GRAD_NORM,
+                grad_sample_mode="functorch",   # per-sample grads for Conv3d, ConvTranspose3d, PReLU
+                poisson_sampling=False,         # fixed batches: 3D volumes can't form empty batches
+            )
+        self.noise_multiplier = float(self.optimizer.noise_multiplier)
+        logger.info(f"[Client {self.client_id}] DP-SGD: noise_multiplier={self.noise_multiplier:.3f}, "
+                    f"C={C.DP_MAX_GRAD_NORM}, target (eps={C.DP_TARGET_EPSILON}, delta={C.DP_TARGET_DELTA}) "
+                    f"over {total_epochs} epochs")
+
+    def _epsilon(self) -> float:
+        return float(self.privacy_engine.get_epsilon(C.DP_TARGET_DELTA)) if self.privacy_engine else 0.0
+
+    # ---------------------------------------------------------------- params
+    def _load_global(self, parameters: List[np.ndarray], config: Dict) -> None:
+        if config.get("params_format", "plain") == "ckks":
+            weights = self.he.decrypt_average(self.he_ctx, parameters, float(config["weight_total"]), self.templates)
+        else:
+            weights = parameters
+        set_model_parameters(self.model, weights)
 
     def get_parameters(self, config: Dict[str, str]) -> List[np.ndarray]:
-        """Return global/local model weights as NumPy arrays."""
-        logger.info(f"[Client {self.client_id}] Sending local parameters to server...")
         return get_model_parameters(self.model)
 
-    def fit(
-        self, parameters: List[np.ndarray], config: Dict[str, str]
-    ) -> Tuple[List[np.ndarray], int, Dict[str, float]]:
-        """
-        Train global model parameters locally on hospital's private dataset partition.
-        """
-        logger.info(f"[Client {self.client_id}] Received global model weights from server. Starting local training...")
-
-        # 1. Update local model with global parameters
-        set_model_parameters(self.model, parameters)
-
-        # 2. Local Training Loop using AdamW and DiceCELoss
-        self.model.train()
-        optimizer = torch.optim.AdamW(self.model.parameters(), lr=LEARNING_RATE)
-
-        total_loss = 0.0
-        num_batches = len(self.train_loader)
-
+    # ---------------------------------------------------------------- fit
+    def fit(self, parameters, config) -> Tuple[List[np.ndarray], int, Dict]:
+        self._load_global(parameters, config)
+        self.train_module.train()
+        t0, epoch_losses = time.time(), []
         for epoch in range(self.local_epochs):
-            running_loss = 0.0
+            running, batches = 0.0, 0
             for batch in self.train_loader:
                 images, labels = unpack_batch(batch, self.device)
-
-                optimizer.zero_grad()
-                outputs = self.model(images)
-                loss = self.loss_function(outputs, labels)
+                if images.shape[0] == 0:
+                    continue
+                self.optimizer.zero_grad()
+                loss = self.loss_function(self.train_module(images), labels)
                 loss.backward()
-                optimizer.step()
+                self.optimizer.step()
+                running += loss.item()
+                batches += 1
+            epoch_losses.append(running / max(batches, 1))
+            logger.info(f"[Client {self.client_id}] epoch {epoch + 1}/{self.local_epochs} loss {epoch_losses[-1]:.4f}")
 
-                running_loss += loss.item()
+        metrics = {
+            "client_id": self.client_id,
+            "train_loss": float(np.mean(epoch_losses)),
+            "num_train": self.num_train,
+            "train_seconds": round(time.time() - t0, 2),
+        }
+        if self.privacy_engine:
+            metrics["dp_epsilon"] = self._epsilon()
+            metrics["dp_noise_multiplier"] = self.noise_multiplier
 
-            epoch_loss = running_loss / num_batches if num_batches > 0 else 0.0
-            total_loss += epoch_loss
-            logger.info(f"[Client {self.client_id}] Epoch {epoch + 1}/{self.local_epochs} - Loss: {epoch_loss:.4f}")
+        weights = get_model_parameters(self.model)
+        if self.he_ctx is not None:
+            payload, stats = self.he.encrypt_weighted(self.he_ctx, weights, self.num_train)
+            metrics.update(stats.as_metrics())
+            return payload, self.num_train, metrics
+        return weights, self.num_train, metrics
 
-        avg_train_loss = total_loss / self.local_epochs
+    # ---------------------------------------------------------------- evaluate
+    def evaluate(self, parameters, config) -> Tuple[float, int, Dict]:
+        self._load_global(parameters, config)
+        result = evaluate_model(self.model, self.val_loader, self.device, self.loss_function)
 
-        # Extract updated model parameters
-        updated_parameters = get_model_parameters(self.model)
+        # The server can't decrypt the global model when HE is on, so hospital 1 keeps
+        # the decrypted copy of every round's global model (each hospital could).
+        if self.client_id == 0 and "server_round" in config:
+            C.CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
+            torch.save(self.model.state_dict(), C.CHECKPOINT_DIR / f"global_model_round_{int(config['server_round'])}.pth")
 
-        # Apply Differential Privacy Gaussian Noise (Opacus / ε=3.2, δ=1e-5)
-        updated_parameters = apply_differential_privacy(updated_parameters, epsilon=3.2, delta=1e-5)
-
-        # Verify TenSEAL CKKS Homomorphic Encryption serialization
-        encrypt_parameters_ckks(updated_parameters)
-
-        sample_count = len(self.train_loader.dataset)
-
-        logger.info(f"[Client {self.client_id}] Local training complete. Returning parameter updates.")
-        return updated_parameters, sample_count, {"train_loss": float(avg_train_loss)}
-
-    def evaluate(
-        self, parameters: List[np.ndarray], config: Dict[str, str]
-    ) -> Tuple[float, int, Dict[str, float]]:
-        """
-        Evaluate global model parameters on hospital's private validation set.
-        """
-        logger.info(f"[Client {self.client_id}] Evaluating global model on validation partition...")
-
-        set_model_parameters(self.model, parameters)
-        self.model.eval()
-        self.dice_metric.reset()
-
-        val_loss = 0.0
-        num_batches = len(self.val_loader)
-
-        with torch.no_grad():
-            for batch in self.val_loader:
-                images, labels = unpack_batch(batch, self.device)
-
-                outputs = self.model(images)
-                loss = self.loss_function(outputs, labels)
-                val_loss += loss.item()
-
-                outputs_list = decollate_batch(outputs)
-                labels_list = decollate_batch(labels)
-
-                outputs_list = [self.post_pred(i) for i in outputs_list]
-                labels_list = [self.post_label(i) for i in labels_list]
-
-                self.dice_metric(outputs_list, labels_list)
-
-        avg_val_loss = val_loss / num_batches if num_batches > 0 else 0.0
-        dice_score = self.dice_metric.aggregate().item()
-        self.dice_metric.reset()
-
-        logger.info(
-            f"[Client {self.client_id}] Validation complete - Val Loss: {avg_val_loss:.4f}, Dice Score: {dice_score:.4f}"
-        )
-
-        sample_count = len(self.val_loader.dataset)
-        return float(avg_val_loss), sample_count, {"dice_score": float(dice_score)}
+        metrics = {"client_id": self.client_id, "num_val": self.num_val,
+                   **{k: v for k, v in result.items() if k.startswith("dice_")}}
+        logger.info(f"[Client {self.client_id}] val loss {result['val_loss']:.4f} | Dice mean {result['dice_mean']:.4f} "
+                    f"(WT {result['dice_wt']:.3f} TC {result['dice_tc']:.3f} ET {result['dice_et']:.3f})")
+        return float(result["val_loss"]), self.num_val, metrics
 
 
 # ============================================================
-# Main Client Runner
+# Entry point
 # ============================================================
 
 def main():
-    parser = argparse.ArgumentParser(description="FedMed Hospital Node Client")
-    parser.add_argument("--client-id", type=int, default=0, help="Client/Hospital ID (0, 1, 2...)")
-    parser.add_argument("--num-clients", type=int, default=NUM_CLIENTS, help="Total number of hospital clients")
-    parser.add_argument("--server-address", type=str, default=SERVER_ADDRESS, help="Flower server gRPC address")
-    parser.add_argument("--epochs", type=int, default=LOCAL_EPOCHS, help="Local training epochs per round")
+    parser = argparse.ArgumentParser(description="FedMed hospital node")
+    parser.add_argument("--client-id", type=int, default=0)
+    parser.add_argument("--num-clients", type=int, default=C.NUM_CLIENTS)
+    parser.add_argument("--num-rounds", type=int, default=C.NUM_ROUNDS, help="for the DP budget")
+    parser.add_argument("--server-address", type=str, default=C.SERVER_ADDRESS)
+    parser.add_argument("--epochs", type=int, default=C.LOCAL_EPOCHS)
     args = parser.parse_args()
 
-    client = FedMedClient(
-        client_id=args.client_id,
-        num_clients=args.num_clients,
-        local_epochs=args.epochs,
-    )
+    client = FedMedClient(client_id=args.client_id, num_clients=args.num_clients,
+                          local_epochs=args.epochs, num_rounds=args.num_rounds)
 
-    logger.info(f"Starting Flower NumPy Client for Hospital Node {args.client_id + 1} connecting to {args.server_address}...")
+    from backend.federated import mtls
+    if C.MTLS_ENABLED:
+        ca, key, cert = mtls.client_credentials(args.client_id)
+        mtls.present_client_certificate(key, cert)
+    else:
+        ca = (C.CERTS_DIR / "ca.crt").read_bytes()
 
-    # Load Root CA Certificate
-    certs_dir = Path(__file__).parent.parent / "privacy" / ".certs"
-    root_cert = (certs_dir / "ca.crt").read_bytes()
-
-    fl.client.start_numpy_client(
+    logger.info(f"Hospital {args.client_id + 1} connecting to {args.server_address} (mTLS={C.MTLS_ENABLED})")
+    fl.client.start_client(
         server_address=args.server_address,
-        client=client,
-        root_certificates=root_cert,
+        client=client.to_client(),
+        root_certificates=ca,
+        grpc_max_message_length=C.GRPC_MAX_MESSAGE_LENGTH,
     )
 
 

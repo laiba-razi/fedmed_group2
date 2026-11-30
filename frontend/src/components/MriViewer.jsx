@@ -1,254 +1,161 @@
 import React, { useState, useEffect } from 'react';
-import { 
-  Layers, 
-  Eye, 
-  Brain, 
-  Sliders, 
-  CheckCircle2, 
-  ShieldCheck, 
-  Sparkles, 
-  Maximize2,
-  Lock,
-  Activity
-} from 'lucide-react';
+import { Layers, Brain, AlertTriangle, Loader2 } from 'lucide-react';
+
+const API = 'http://127.0.0.1:8000';
+const MODALITIES = [
+  { id: 't2f', label: 'T2-FLAIR' },
+  { id: 't1c', label: 'T1-CE' },
+  { id: 't1n', label: 'T1-Native' },
+  { id: 't2w', label: 'T2-Weighted' },
+];
+const REGIONS = [
+  { key: 'WT', label: 'Whole Tumor (WT)', dot: 'bg-cyan-400', on: 'bg-cyan-950/60 border-cyan-800 text-cyan-300' },
+  { key: 'TC', label: 'Tumor Core (TC)', dot: 'bg-violet-400', on: 'bg-violet-950/60 border-violet-800 text-violet-300' },
+  { key: 'ET', label: 'Enhancing Tumor (ET)', dot: 'bg-emerald-400', on: 'bg-emerald-950/60 border-emerald-800 text-emerald-300' },
+];
+const PANELS = [
+  { key: 'ground_truth', title: 'Ground Truth (radiologist)' },
+  { key: 'centralized', title: 'Centralized Baseline' },
+  { key: 'federated', title: 'FedMed Federated Model' },
+];
+const pct = (v) => (v === undefined || v === null ? '--' : `${(v * 100).toFixed(1)}%`);
+
+function Panel({ title, panel, sliceIdx }) {
+  return (
+    <div className="glass-card p-4 border-slate-700/80 space-y-3">
+      <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+        <span className="text-xs font-bold text-slate-300">{title}</span>
+        {panel?.dice && (
+          <span className="text-[11px] font-mono text-cyan-400 bg-cyan-950 px-2 py-0.5 rounded border border-cyan-800">
+            Case Dice {pct(panel.dice.mean)}
+          </span>
+        )}
+      </div>
+      <div className="relative aspect-square rounded-xl bg-black border border-slate-800 overflow-hidden flex items-center justify-center">
+        {panel ? (
+          <img src={panel.image} alt={`${title}, slice ${sliceIdx}`} className="w-full h-full object-contain" style={{ imageRendering: 'pixelated' }} />
+        ) : (
+          <div className="text-center text-xs text-slate-500 p-6 space-y-2">
+            <Brain className="w-10 h-10 mx-auto text-slate-700" />
+            <div>No checkpoint yet. Train this model to see its prediction.</div>
+          </div>
+        )}
+      </div>
+      {panel && (
+        <div className="text-[11px] font-mono text-slate-400 flex flex-wrap justify-between gap-2">
+          {panel.dice ? <span>WT {pct(panel.dice.WT)} · TC {pct(panel.dice.TC)} · ET {pct(panel.dice.ET)}</span> : <span>Reference segmentation</span>}
+          <span>Tumor {panel.tumor_volume_ml} mL</span>
+        </div>
+      )}
+    </div>
+  );
+}
 
 export default function MriViewer() {
   const [sliceIndex, setSliceIndex] = useState(78);
-  const [modality, setModality] = useState('T2f'); // T1c, T1n, T2f, T2w
-  const [masks, setMasks] = useState({
-    WT: true, // Whole Tumor (Cyan)
-    TC: true, // Tumor Core (Violet)
-    ET: true, // Enhancing Tumor (Emerald)
-  });
+  const [modality, setModality] = useState('t2f');
+  const [masks, setMasks] = useState({ WT: true, TC: true, ET: true });
+  const [sample, setSample] = useState(null);
+  const [error, setError] = useState('');
+  const [loading, setLoading] = useState(false);
 
-  const [sampleData, setSampleData] = useState({
-    patient_id: "BraTS2023_00142",
-    has_tumor: true,
-    tumor_volume_cc: 34.2,
-    centralized_dice: 0.741,
-    federated_dice: 0.735
-  });
-
-  const toggleMask = (key) => {
-    setMasks((prev) => ({ ...prev, [key]: !prev[key] }));
-  };
-
-  // Fetch live slice data from FastAPI backend
   useEffect(() => {
-    const fetchSliceData = async () => {
+    let cancelled = false;
+    const load = async () => {
+      setLoading(true);
       try {
-        const res = await fetch(`http://127.0.0.1:8000/api/mri-sample?slice_idx=${sliceIndex}&modality=${modality}`);
-        if (res.ok) {
-          const data = await res.json();
-          setSampleData(data);
+        const q = new URLSearchParams({ slice_idx: sliceIndex, modality, wt: masks.WT, tc: masks.TC, et: masks.ET });
+        const res = await fetch(`${API}/api/mri-sample?${q}`);
+        const body = await res.json();
+        if (cancelled) return;
+        if (!res.ok) {
+          setError(body.detail || `HTTP ${res.status}`);
+        } else {
+          setSample(body);
+          setError('');
+          if (body.slice_idx !== sliceIndex) setSliceIndex(body.slice_idx);
         }
-      } catch (err) {
-        // Fallback
+      } catch {
+        if (!cancelled) setError('Backend offline: start it with `python -m backend.api`.');
+      } finally {
+        if (!cancelled) setLoading(false);
       }
     };
-    fetchSliceData();
-  }, [sliceIndex, modality]);
+    const t = setTimeout(load, 80);   // debounce slider drags
+    return () => { cancelled = true; clearTimeout(t); };
+  }, [sliceIndex, modality, masks]);
+
+  const numSlices = sample?.num_slices ?? 155;
 
   return (
     <div className="relative z-10 min-h-screen text-slate-200 pt-28 pb-20 px-6 max-w-7xl mx-auto space-y-8">
-      
-      {/* Top Header */}
       <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 border-b border-slate-800 pb-6">
         <div>
           <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-violet-950/80 border border-violet-800/60 text-xs font-mono text-violet-400 mb-2">
             <Layers className="w-3.5 h-3.5" />
-            <span>3D BRAIN TUMOR SEGMENTATION ENGINE</span>
+            <span>3D BRAIN TUMOR SEGMENTATION</span>
           </div>
-          <h1 className="text-3xl sm:text-4xl font-extrabold text-silver-gradient">
-            3D MRI Tumor Viewer & Model Evaluator
-          </h1>
+          <h1 className="text-3xl sm:text-4xl font-extrabold text-silver-gradient">3D MRI Viewer & Model Comparison</h1>
           <p className="text-slate-400 text-sm">
-            Interactive multi-sequence BraTS 2023 brain scan segmentation comparing Centralized Baseline vs FedMed Federated Model.
+            A held-out validation case: real MRI slices with the radiologist's labels and each model's sliding-window prediction.
           </p>
         </div>
-
         <div className="px-4 py-2 rounded-xl bg-slate-900 border border-slate-800 text-xs font-mono text-slate-300 flex items-center gap-2">
-          <Brain className="w-4 h-4 text-cyan-400" />
-          <span>Patient ID: {sampleData.patient_id || 'BraTS2023_00142'}</span>
+          {loading ? <Loader2 className="w-4 h-4 animate-spin text-cyan-400" /> : <Brain className="w-4 h-4 text-cyan-400" />}
+          <span>{sample ? `${sample.case_id} · ${sample.dimensions.join('×')}` : 'No case loaded'}</span>
         </div>
       </div>
 
-      {/* Main Grid: Controls + Dual Viewer Panels */}
+      {error && (
+        <div className="p-3 rounded-xl bg-amber-950/50 border border-amber-800/60 text-amber-300 text-xs font-mono flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 shrink-0" /> {error}
+        </div>
+      )}
+
       <div className="grid lg:grid-cols-12 gap-8 items-start">
-        
-        {/* Left Column: Interactive Controls Card */}
-        <div className="lg:col-span-4 glass-card p-6 border-slate-700/80 space-y-6">
-          
-          {/* Modality Selector */}
+        <div className="lg:col-span-3 glass-card p-6 border-slate-700/80 space-y-6">
           <div className="space-y-3">
-            <label className="text-xs font-mono text-slate-400 font-bold uppercase tracking-wider block">
-              MRI Sequence Modality
-            </label>
-            <div className="grid grid-cols-4 gap-2">
-              {[
-                { id: 'T2f', label: 'T2-FLAIR' },
-                { id: 'T1c', label: 'T1-CE' },
-                { id: 'T1n', label: 'T1-Native' },
-                { id: 'T2w', label: 'T2-Weight' }
-              ].map((item) => (
-                <button
-                  key={item.id}
-                  onClick={() => setModality(item.id)}
-                  className={`py-2 px-1 rounded-lg text-xs font-mono font-bold transition-all border ${
-                    modality === item.id
-                      ? 'bg-cyan-950 text-cyan-400 border-cyan-700 shadow-md'
-                      : 'bg-slate-900 text-slate-400 border-slate-800 hover:text-slate-200'
-                  }`}
-                >
-                  {item.id}
+            <label className="text-xs font-mono text-slate-400 font-bold uppercase tracking-wider block">MRI Sequence</label>
+            <div className="grid grid-cols-2 gap-2">
+              {MODALITIES.map((m) => (
+                <button key={m.id} onClick={() => setModality(m.id)}
+                  className={`py-2 px-1 rounded-lg text-xs font-mono font-bold border ${modality === m.id ? 'bg-cyan-950 text-cyan-400 border-cyan-700' : 'bg-slate-900 text-slate-400 border-slate-800 hover:text-slate-200'}`}>
+                  {m.label}
                 </button>
               ))}
             </div>
           </div>
 
-          {/* Slice Depth Slider */}
           <div className="space-y-3">
             <div className="flex items-center justify-between text-xs font-mono">
-              <span className="text-slate-400 font-bold uppercase">Axial Slice Depth</span>
-              <span className="text-cyan-400 font-bold">{sliceIndex} / 155</span>
+              <span className="text-slate-400 font-bold uppercase">Axial slice</span>
+              <span className="text-cyan-400 font-bold">{sliceIndex} / {numSlices}</span>
             </div>
-            <input 
-              type="range" 
-              min="1" 
-              max="155" 
-              value={sliceIndex} 
-              onChange={(e) => setSliceIndex(Number(e.target.value))} 
-              className="w-full accent-cyan-400 bg-slate-800 rounded-lg cursor-pointer"
-            />
-          </div>
-
-          {/* Tumor Mask Toggles */}
-          <div className="space-y-3 pt-2 border-t border-slate-800">
-            <label className="text-xs font-mono text-slate-400 font-bold uppercase tracking-wider block">
-              Segmentation Mask Overlays
-            </label>
-            <div className="space-y-2">
-              
-              <button
-                onClick={() => toggleMask('WT')}
-                className={`w-full p-3 rounded-xl border text-xs font-medium flex items-center justify-between transition-all ${
-                  masks.WT ? 'bg-cyan-950/60 border-cyan-800 text-cyan-300' : 'bg-slate-900 border-slate-800 text-slate-500'
-                }`}
-              >
-                <div className="flex items-center gap-2">
-                  <span className="w-3 h-3 rounded-full bg-cyan-400 border border-cyan-200 shadow-[0_0_8px_#06b6d4]"></span>
-                  <span>Whole Tumor (WT)</span>
-                </div>
-                <span className="font-mono text-[11px]">{masks.WT ? 'VISIBLE' : 'HIDDEN'}</span>
-              </button>
-
-              <button
-                onClick={() => toggleMask('TC')}
-                className={`w-full p-3 rounded-xl border text-xs font-medium flex items-center justify-between transition-all ${
-                  masks.TC ? 'bg-violet-950/60 border-violet-800 text-violet-300' : 'bg-slate-900 border-slate-800 text-slate-500'
-                }`}
-              >
-                <div className="flex items-center gap-2">
-                  <span className="w-3 h-3 rounded-full bg-violet-400 border border-violet-200 shadow-[0_0_8px_#8b5cf6]"></span>
-                  <span>Tumor Core (TC)</span>
-                </div>
-                <span className="font-mono text-[11px]">{masks.TC ? 'VISIBLE' : 'HIDDEN'}</span>
-              </button>
-
-              <button
-                onClick={() => toggleMask('ET')}
-                className={`w-full p-3 rounded-xl border text-xs font-medium flex items-center justify-between transition-all ${
-                  masks.ET ? 'bg-emerald-950/60 border-emerald-800 text-emerald-300' : 'bg-slate-900 border-slate-800 text-slate-500'
-                }`}
-              >
-                <div className="flex items-center gap-2">
-                  <span className="w-3 h-3 rounded-full bg-emerald-400 border border-emerald-200 shadow-[0_0_8px_#10b981]"></span>
-                  <span>Enhancing Tumor (ET)</span>
-                </div>
-                <span className="font-mono text-[11px]">{masks.ET ? 'VISIBLE' : 'HIDDEN'}</span>
-              </button>
-
+            <input type="range" min="1" max={numSlices} value={Math.min(sliceIndex, numSlices)}
+              onChange={(e) => setSliceIndex(Number(e.target.value))} className="w-full accent-cyan-400 cursor-pointer" />
+            <div className="text-[11px] font-mono text-slate-500">
+              {sample ? (sample.slice_has_tumor ? 'Tumor present on this slice' : 'No tumor on this slice') : ''}
             </div>
           </div>
 
+          <div className="space-y-2 pt-2 border-t border-slate-800">
+            <label className="text-xs font-mono text-slate-400 font-bold uppercase tracking-wider block">Overlays</label>
+            {REGIONS.map((r) => (
+              <button key={r.key} onClick={() => setMasks((p) => ({ ...p, [r.key]: !p[r.key] }))}
+                className={`w-full p-3 rounded-xl border text-xs font-medium flex items-center justify-between ${masks[r.key] ? r.on : 'bg-slate-900 border-slate-800 text-slate-500'}`}>
+                <span className="flex items-center gap-2"><span className={`w-3 h-3 rounded-full ${r.dot}`}></span>{r.label}</span>
+                <span className="font-mono text-[11px]">{masks[r.key] ? 'ON' : 'OFF'}</span>
+              </button>
+            ))}
+          </div>
         </div>
 
-        {/* Right Column: Side-by-Side Model Comparison Viewer */}
-        <div className="lg:col-span-8 grid sm:grid-cols-2 gap-6">
-          
-          {/* Panel 1: Centralized Baseline Model */}
-          <div className="glass-card p-5 border-slate-700/80 space-y-4">
-            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-              <span className="text-xs font-bold text-slate-300">Centralized Baseline</span>
-              <span className="text-[11px] font-mono text-slate-400 bg-slate-900 px-2 py-0.5 rounded border border-slate-800">
-                Dice: {(sampleData.centralized_dice * 100).toFixed(1)}%
-              </span>
-            </div>
-
-            {/* MRI Viewer Screen Box */}
-            <div className="relative aspect-square rounded-xl bg-slate-950 border border-slate-800 overflow-hidden flex items-center justify-center">
-              <div className="absolute inset-0 bg-[radial-gradient(#1e293b_1px,transparent_1px)] [background-size:14px_14px] opacity-30"></div>
-              
-              {/* Brain Slice Graphic */}
-              <div className="relative z-10 text-center space-y-2">
-                <Brain className="w-24 h-24 text-slate-600 mx-auto" />
-                <div className="text-xs font-mono text-slate-400">
-                  Slice {sliceIndex} [{modality}]
-                </div>
-              </div>
-
-              {/* Tumor Mask Highlights */}
-              {masks.WT && sampleData.has_tumor && <div className="absolute top-1/3 left-1/3 w-28 h-24 rounded-full bg-cyan-500/20 border-2 border-cyan-400/80 blur-xs"></div>}
-              {masks.TC && sampleData.has_tumor && <div className="absolute top-1/3 left-1/3 w-16 h-14 rounded-full bg-violet-500/30 border-2 border-violet-400/90 blur-xs"></div>}
-              {masks.ET && sampleData.has_tumor && <div className="absolute top-1/3 left-1/3 w-8 h-8 rounded-full bg-emerald-500/40 border-2 border-emerald-400/90 blur-xs"></div>}
-            </div>
-
-            <div className="text-xs text-slate-400 font-mono flex items-center justify-between">
-              <span>Cloud Transfer: <strong className="text-red-400">Required</strong></span>
-              <span>Latency: 140ms</span>
-            </div>
-          </div>
-
-          {/* Panel 2: FedMed Encrypted Federated Model */}
-          <div className="glass-card p-5 border-cyan-900/40 space-y-4 relative">
-            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-              <div className="flex items-center gap-1.5">
-                <span className="w-2 h-2 rounded-full bg-cyan-400 animate-pulse"></span>
-                <span className="text-xs font-bold text-cyan-300">FedMed Federated Engine</span>
-              </div>
-              <span className="text-[11px] font-mono text-cyan-400 bg-cyan-950 px-2 py-0.5 rounded border border-cyan-800">
-                Dice: {(sampleData.federated_dice * 100).toFixed(1)}%
-              </span>
-            </div>
-
-            {/* MRI Viewer Screen Box */}
-            <div className="relative aspect-square rounded-xl bg-slate-950 border border-cyan-900/60 overflow-hidden flex items-center justify-center">
-              <div className="absolute inset-0 bg-[radial-gradient(#083344_1px,transparent_1px)] [background-size:14px_14px] opacity-40"></div>
-              
-              {/* Brain Slice Graphic */}
-              <div className="relative z-10 text-center space-y-2">
-                <Brain className="w-24 h-24 text-cyan-400 mx-auto animate-pulse" style={{ animationDuration: '4s' }} />
-                <div className="text-xs font-mono text-cyan-300">
-                  Slice {sliceIndex} [{modality}]
-                </div>
-              </div>
-
-              {/* Tumor Mask Highlights */}
-              {masks.WT && sampleData.has_tumor && <div className="absolute top-1/3 left-1/3 w-28 h-24 rounded-full bg-cyan-500/30 border-2 border-cyan-400 shadow-[0_0_15px_#06b6d4] blur-xs"></div>}
-              {masks.TC && sampleData.has_tumor && <div className="absolute top-1/3 left-1/3 w-16 h-14 rounded-full bg-violet-500/40 border-2 border-violet-400 shadow-[0_0_15px_#8b5cf6] blur-xs"></div>}
-              {masks.ET && sampleData.has_tumor && <div className="absolute top-1/3 left-1/3 w-8 h-8 rounded-full bg-emerald-500/50 border-2 border-emerald-400 shadow-[0_0_15px_#10b981] blur-xs"></div>}
-            </div>
-
-            <div className="text-xs text-slate-400 font-mono flex items-center justify-between">
-              <span>Cloud Transfer: <strong className="text-emerald-400">0 Bytes</strong></span>
-              <span>Latency: 12ms (Local)</span>
-            </div>
-          </div>
-
+        <div className="lg:col-span-9 grid sm:grid-cols-3 gap-4">
+          {PANELS.map((p) => (
+            <Panel key={p.key} title={p.title} panel={sample?.panels?.[p.key]} sliceIdx={sliceIndex} />
+          ))}
         </div>
-
       </div>
-
     </div>
   );
 }

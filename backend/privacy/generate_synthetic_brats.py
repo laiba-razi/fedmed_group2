@@ -1,63 +1,73 @@
 """
-FedMed - Synthetic BraTS Dataset Generator
-Generates mock 3D MRI volumes to test federated learning pipelines.
+FedMed - synthetic BraTS-format cases for smoke tests (NOT for reporting results).
+
+Each case has the real BraTS 2023 layout and label scheme:
+  <case>/<case>-{t1c,t1n,t2f,t2w}.nii.gz, <case>-seg.nii.gz
+  labels: 2 = edema shell, 1 = necrotic core, 3 = enhancing rim around the core
+Tumour position and size are random per case; each modality gets a different
+contrast for each label, plus noise and a brain-shaped ellipsoid.
+
+    python -m backend.privacy.generate_synthetic_brats --cases 12 --size 48 --out datasets/synthetic_brats
 """
 
-import os
+import argparse
 from pathlib import Path
-import numpy as np
+
 import nibabel as nib
+import numpy as np
 
-# Dataset Configuration
-ROOT_DIR = Path(__file__).parent.parent.parent / "datasets" / "synthetic_brats"
-NUM_PATIENTS = 6
-IMAGE_SIZE = (128, 128, 128)
 MODALITIES = ["t1c", "t1n", "t2f", "t2w"]
+# mean intensity per label (bg-brain, NETC, SNFH, ET) for each modality
+CONTRAST = {"t1c": (100, 60, 95, 190), "t1n": (100, 70, 85, 95),
+            "t2f": (100, 120, 185, 150), "t2w": (100, 170, 160, 140)}
 
-def create_synthetic_tumor_mask(shape):
-    """Create a 3D sphere as a mock tumor segmentation mask."""
-    mask = np.zeros(shape, dtype=np.uint8)
-    center = [s // 2 for s in shape]
-    radius = 15
 
-    z, y, x = np.ogrid[:shape[0], :shape[1], :shape[2]]
-    dist_from_center = np.sqrt((x - center[2])**2 + (y - center[1])**2 + (z - center[0])**2)
-    mask[dist_from_center <= radius] = 1 # Mock tumor class 1
+def make_case(rng, size):
+    shape = (size, size, max(16, int(size * 0.65)))   # BraTS volumes are 240x240x155
+    zz, yy, xx = np.meshgrid(*[np.arange(s) for s in shape], indexing="ij")
+    c = np.array(shape) / 2
+    brain = ((zz - c[0]) / (0.45 * shape[0])) ** 2 + ((yy - c[1]) / (0.40 * shape[1])) ** 2 + ((xx - c[2]) / (0.45 * shape[2])) ** 2 <= 1
 
-    return mask
+    center = c + rng.uniform(-0.15, 0.15, 3) * np.array(shape)
+    r = rng.uniform(0.10, 0.18) * min(shape)
+    d = np.sqrt((zz - center[0]) ** 2 + (yy - center[1]) ** 2 + (xx - center[2]) ** 2)
+    label = np.zeros(shape, np.uint8)
+    label[(d <= 1.8 * r) & brain] = 2       # edema
+    label[d <= r] = 3                       # enhancing rim
+    label[d <= 0.6 * r] = 1                 # necrotic core
 
-def generate_patient_data(patient_id):
-    """Generate mock MRI modalities and mask for a single patient."""
-    patient_dir = ROOT_DIR / patient_id
-    patient_dir.mkdir(parents=True, exist_ok=True)
-    print(f"Generating data for {patient_id} in {patient_dir}")
+    images = {}
+    for m in MODALITIES:
+        img = np.zeros(shape, np.float32)
+        for lab, mean in enumerate(CONTRAST[m]):
+            img[(label == lab) & brain] = mean
+        img[label > 0] = np.array(CONTRAST[m])[label[label > 0]]
+        img += rng.normal(0, 12, shape).astype(np.float32) * brain
+        img[~brain] = 0
+        images[m] = img
+    return images, label
 
-    affine = np.eye(4)
-    
-    # 1. Generate Tumor Mask
-    mask_data = create_synthetic_tumor_mask(IMAGE_SIZE)
-    mask_img = nib.Nifti1Image(mask_data, affine)
-    nib.save(mask_img, str(patient_dir / f"{patient_id}-seg.nii.gz"))
 
-    # 2. Generate Modalities (Noise + intensity over the tumor)
-    for modality in MODALITIES:
-        # Background noise
-        img_data = np.random.normal(loc=100, scale=20, size=IMAGE_SIZE).astype(np.float32)
-        # Highlight tumor region slightly to simulate signal
-        img_data[mask_data == 1] += 50.0 
-        
-        img = nib.Nifti1Image(img_data, affine)
-        nib.save(img, str(patient_dir / f"{patient_id}-{modality}.nii.gz"))
+def main(out: Path, cases: int, size: int, seed: int = 0):
+    rng = np.random.default_rng(seed)
+    out.mkdir(parents=True, exist_ok=True)
+    for i in range(1, cases + 1):
+        pid = f"BraTS-GLI-{i:05d}-000"
+        d = out / pid
+        d.mkdir(exist_ok=True)
+        images, label = make_case(rng, size)
+        affine = np.eye(4)
+        nib.save(nib.Nifti1Image(label, affine), str(d / f"{pid}-seg.nii.gz"))
+        for m, img in images.items():
+            nib.save(nib.Nifti1Image(img, affine), str(d / f"{pid}-{m}.nii.gz"))
+    print(f"Wrote {cases} synthetic cases of shape {label.shape} to {out}")
 
-def main():
-    print(f"Creating synthetic dataset in: {ROOT_DIR}")
-    ROOT_DIR.mkdir(parents=True, exist_ok=True)
-    
-    for i in range(1, NUM_PATIENTS + 1):
-        patient_id = f"BraTS-GLI-{i:05d}-000"
-        generate_patient_data(patient_id)
-        
-    print("Dataset generation complete!")
 
 if __name__ == "__main__":
-    main()
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", type=Path, default=Path(__file__).resolve().parents[2] / "datasets" / "synthetic_brats")
+    ap.add_argument("--cases", type=int, default=12)
+    ap.add_argument("--size", type=int, default=48)
+    ap.add_argument("--seed", type=int, default=0)
+    a = ap.parse_args()
+    main(a.out, a.cases, a.size, a.seed)

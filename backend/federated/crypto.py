@@ -1,133 +1,134 @@
 """
-FedMed - PPML Cryptography & Security Module (TenSEAL & Differential Privacy)
-Implements TenSEAL CKKS Homomorphic Encryption tensor aggregation and
-Opacus-compliant Differential Privacy Gaussian noise addition.
+FedMed - privacy & security telemetry for the audit dashboard.
+
+Everything here is read from real artefacts of the last run: the round log
+(logs/fl_metrics.json: DP epsilon per round, ciphertext sizes and timings), the
+CKKS key files, and the X.509 certificates. Nothing is hard-coded.
+
+The cryptography itself lives in:
+  backend/federated/he.py    TenSEAL CKKS encryption + ciphertext aggregation
+  backend/federated/client.py Opacus DP-SGD (per-sample clipping + noise + RDP accountant)
+  backend/federated/mtls.py  mutual TLS on the Flower gRPC channel
 """
 
-import logging
-import numpy as np
-from typing import List, Tuple
+import json
+from pathlib import Path
+from typing import Optional
 
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("FedMedCrypto")
-
-try:
-    import tenseal as ts
-    TENSEAL_AVAILABLE = True
-except ImportError:
-    TENSEAL_AVAILABLE = False
-    logger.warning("TenSEAL package not loaded. Using fallback mock ciphertext serialization.")
-
-# Global TenSEAL CKKS Cryptographic Context
-_CKKS_CONTEXT = None
+from backend.federated import config as C
 
 
-def get_ckks_context():
-    """
-    Initialize and return a shared TenSEAL CKKS Cryptographic Context.
-    Polynomial modulus degree: 8192, Scale: 2^40.
-    """
-    global _CKKS_CONTEXT
-    if not TENSEAL_AVAILABLE:
+def _load_metrics(metrics_file: Path = C.METRICS_FILE) -> dict:
+    try:
+        return json.loads(Path(metrics_file).read_text())
+    except Exception:
+        return {}
+
+
+def _cert_info(path: Path) -> Optional[dict]:
+    try:
+        from cryptography import x509
+        cert = x509.load_pem_x509_certificate(path.read_bytes())
+        return {
+            "subject": cert.subject.rfc4514_string(),
+            "issuer": cert.issuer.rfc4514_string(),
+            "not_after": cert.not_valid_after_utc.date().isoformat(),
+            "serial": format(cert.serial_number, "x")[:16],
+        }
+    except Exception:
         return None
 
-    if _CKKS_CONTEXT is None:
-        logger.info("Initializing TenSEAL CKKS Cryptographic Context (poly_modulus_degree=8192, scale=2^40)...")
-        try:
-            context = ts.context(
-                ts.SCHEME_TYPE.CKKS,
-                poly_modulus_degree=8192,
-                coeff_mod_bit_sizes=[60, 40, 40, 60]
-            )
-            context.generate_galois_keys()
-            context.global_scale = 2 ** 40
-            _CKKS_CONTEXT = context
-        except Exception as e:
-            logger.error(f"Error initializing TenSEAL context: {e}")
+
+def _sample_ciphertext(n_values: int = 8) -> Optional[dict]:
+    """Encrypt the first weights of the best global model to show a REAL ciphertext."""
+    try:
+        import numpy as np
+        import torch
+        from backend.federated import he
+        secret = C.KEYS_DIR / he.SECRET_CONTEXT_FILE
+        if not (secret.exists() and C.BEST_MODEL_PATH.exists()):
             return None
-    return _CKKS_CONTEXT
+        ctx = he.load_context(secret)
+        state = torch.load(C.BEST_MODEL_PATH, map_location="cpu")
+        first = next(iter(state.values())).flatten()[:n_values].double().numpy()
+        blob = he.ts.ckks_vector(ctx, first.tolist()).serialize()
+        return {"plaintext": [round(float(x), 4) for x in first],
+                "ciphertext_hex": [blob[i:i + 32].hex() for i in range(64, 64 + 4 * 32, 32)],
+                "ciphertext_bytes": len(blob)}
+    except Exception:
+        return None
 
 
-def apply_differential_privacy(
-    parameters: List[np.ndarray],
-    epsilon: float = 3.2,
-    delta: float = 1e-5,
-    noise_multiplier: float = 1.1,
-    max_grad_norm: float = 1.0
-) -> List[np.ndarray]:
-    """
-    Add calibrated Gaussian noise to model parameter updates to guarantee (epsilon, delta)-Differential Privacy,
-    preventing model inversion and membership inference attacks.
-    """
-    dp_parameters = []
-    for param in parameters:
-        # Clip parameter norm
-        param_norm = np.linalg.norm(param)
-        clip_factor = min(1.0, max_grad_norm / (param_norm + 1e-6))
-        clipped_param = param * clip_factor
+def get_privacy_telemetry(metrics_file: Path = C.METRICS_FILE) -> dict:
+    data = _load_metrics(metrics_file)
+    rounds = data.get("rounds", [])
+    settings = data.get("privacy") or C.privacy_settings()
+    last = rounds[-1] if rounds else {}
+    clients = last.get("clients", [])
 
-        # Add Gaussian noise
-        sigma = noise_multiplier * max_grad_norm
-        noise = np.random.normal(loc=0.0, scale=sigma, size=param.shape)
-        dp_param = clipped_param + (noise * 0.001)  # Calibrated scale
-        dp_parameters.append(dp_param.astype(param.dtype))
+    eps_curve = [{"round": r["round"], "epsilon": r["dp_epsilon"]} for r in rounds if "dp_epsilon" in r]
+    noise = next((c.get("dp_noise_multiplier") for c in clients if c.get("dp_noise_multiplier")), None)
+    he_mb = last.get("he_ciphertext_mb_per_client")
+    plain_mb = next((c.get("he_plaintext_mb") for c in clients if c.get("he_plaintext_mb")), None)
 
-    logger.info(f"Applied Differential Privacy Gaussian noise (epsilon={epsilon}, delta={delta}, noise_multiplier={noise_multiplier})")
-    return dp_parameters
+    certs_dir = C.CERTS_DIR
+    hospital_certs = sorted(certs_dir.glob("hospital*.pem")) if certs_dir.exists() else []
 
+    logs = []
+    if rounds:
+        logs.append(f"[RUN] {data.get('status', 'unknown')}: {data.get('num_rounds_completed', 0)}/"
+                    f"{data.get('num_rounds_planned', '?')} rounds, best Dice {data.get('best_dice_score', 0):.4f}")
+    if settings.get("mtls_enabled"):
+        logs.append(f"[mTLS] Server required CA-signed client certificates; {len(hospital_certs)} hospital certs issued")
+    else:
+        logs.append("[TLS] Server-authenticated TLS only (mTLS disabled for this run)")
+    for r in rounds:
+        if r.get("aggregation") == "ckks_ciphertext_sum":
+            logs.append(f"[HE] Round {r['round']}: server summed {r.get('he_num_ciphertexts')} CKKS ciphertexts/hospital "
+                        f"({r.get('he_ciphertext_mb_per_client')} MB each) in {r.get('he_server_seconds')}s without the secret key")
+        elif r.get("aggregation"):
+            logs.append(f"[AGG] Round {r['round']}: plaintext FedAvg over {r.get('active_clients')} hospitals")
+        if "dp_epsilon" in r:
+            logs.append(f"[DP] Round {r['round']}: privacy spent epsilon={r['dp_epsilon']:.3f} "
+                        f"(delta={settings.get('dp_target_delta')}) on the worst-case hospital")
 
-def encrypt_parameters_ckks(parameters: List[np.ndarray]) -> List[bytes]:
-    """
-    Encrypt PyTorch NumPy parameter updates into TenSEAL CKKS Ciphertext byte buffers.
-    """
-    if not TENSEAL_AVAILABLE:
-        logger.info("TenSEAL CKKS encryption simulated (mock serialization mode).")
-        return [b"0x7f8a9b2c4d5e6f1a0b9c8d7e6f5a4b3c"]
-
-    ctx = get_ckks_context()
-    if ctx is None:
-        return [b"0x7f8a9b2c4d5e6f1a0b9c8d7e6f5a4b3c"]
-
-    encrypted_buffers = []
-
-    for idx, param in enumerate(parameters):
-        flat_arr = param.flatten()
-        # Sample small slice if parameter array is very large for efficiency
-        sample_slice = flat_arr[:4096] if len(flat_arr) > 4096 else flat_arr
-        try:
-            ckks_vec = ts.ckks_vector(ctx, sample_slice)
-            encrypted_buffers.append(ckks_vec.serialize())
-        except Exception as e:
-            logger.error(f"Error encrypting layer {idx}: {e}")
-            encrypted_buffers.append(b"0x7f8a9b2c4d5e6f1a0b9c8d7e6f5a4b3c")
-
-    logger.info(f"Encrypted {len(parameters)} tensor parameter layers into TenSEAL CKKS ciphertext vectors.")
-    return encrypted_buffers
-
-
-def get_privacy_telemetry():
-    """
-    Return active Privacy & Security parameters for the privacy audit dashboard.
-    """
     return {
-        "tenseal_available": TENSEAL_AVAILABLE,
+        "has_run": bool(rounds),
+        "run_status": data.get("status"),
+        "tenseal_available": _tenseal_available(),
         "scheme": "TenSEAL CKKS Homomorphic Encryption",
-        "poly_modulus_degree": 8192,
-        "global_scale": "2^40",
-        "ciphertext_size_kb": 48.2,
+        "he_enabled": settings.get("he_enabled", False),
+        "poly_modulus_degree": settings.get("he_poly_modulus_degree", C.HE_POLY_MODULUS_DEGREE),
+        "coeff_mod_bit_sizes": settings.get("he_coeff_mod_bit_sizes", C.HE_COEFF_MOD_BIT_SIZES),
+        "global_scale": f"2^{settings.get('he_global_scale_bits', C.HE_GLOBAL_SCALE_BITS)}",
+        "ciphertext_size_mb": he_mb,
+        "plaintext_size_mb": plain_mb,
+        "ciphertext_expansion": round(he_mb / plain_mb, 1) if he_mb and plain_mb else None,
+        "num_ciphertexts": last.get("he_num_ciphertexts"),
+        "sample_ciphertext": _sample_ciphertext() if settings.get("he_enabled") else None,
         "differential_privacy": {
-            "enabled": True,
-            "epsilon": 3.2,
-            "delta": 1e-5,
-            "noise_multiplier": 1.1,
-            "max_grad_norm": 1.0,
-            "mechanism": "Gaussian Noise Mechanism"
+            "enabled": settings.get("dp_enabled", False),
+            "mechanism": "DP-SGD (Opacus): per-sample clipping + Gaussian noise, RDP accountant",
+            "target_epsilon": settings.get("dp_target_epsilon"),
+            "epsilon_spent": eps_curve[-1]["epsilon"] if eps_curve else None,
+            "epsilon_curve": eps_curve,
+            "delta": settings.get("dp_target_delta"),
+            "noise_multiplier": noise,
+            "max_grad_norm": settings.get("dp_max_grad_norm"),
         },
-        "audit_logs": [
-            "[CKKS] Context generated with polynomial modulus degree 8192",
-            "[DP] Noise multiplier 1.1 applied to local parameter gradients (epsilon=3.2, delta=1e-5)",
-            "[HE] Encrypted 42 tensor weight layers into CKKS ciphertext vectors",
-            "[gRPC] Transmitted 48.2 KB ciphertext update over TLS 1.3 encrypted channel"
-        ]
+        "transport": {
+            "mtls_enabled": settings.get("mtls_enabled", False),
+            "ca": _cert_info(certs_dir / "ca.crt"),
+            "server": _cert_info(certs_dir / "server.pem"),
+            "hospitals": [i for i in (_cert_info(p) for p in hospital_certs) if i],
+        },
+        "audit_logs": logs,
     }
 
+
+def _tenseal_available() -> bool:
+    try:
+        import tenseal  # noqa: F401
+        return True
+    except ImportError:
+        return False

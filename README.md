@@ -9,7 +9,7 @@
 ![gRPC](https://img.shields.io/badge/gRPC-TLS_v1.3-244c5a?style=for-the-badge&logo=grpc&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-green?style=for-the-badge)
 
-**FedMed** is a production-grade, cross-silo Federated Learning (FL) and Privacy-Preserving Machine Learning (PPML) platform designed for healthcare. It enables medical institutions to collaboratively train a shared 3D MONAI U-Net brain tumor segmentation model across global hospital nodes without transferring sensitive raw patient MRI scans outside local firewalls (**HIPAA & GDPR Compliant**).
+**FedMed** is a cross-silo Federated Learning (FL) and Privacy-Preserving Machine Learning (PPML) platform designed for healthcare. It enables medical institutions to collaboratively train a shared 3D MONAI U-Net brain tumor segmentation model across global hospital nodes without transferring sensitive raw patient MRI scans outside local firewalls (designed with HIPAA/GDPR data-minimisation in mind).
 
 ---
 
@@ -70,16 +70,16 @@ graph TD
     end
 
     %% FL Communication Loop
-    Flwr <-->|gRPC TLS v1.3 Channel| Silo1
-    Flwr <-->|gRPC TLS v1.3 Channel| Silo2
-    Flwr <-->|gRPC TLS v1.3 Channel| Silo3
+    Flwr <-->|gRPC mutual TLS| Silo1
+    Flwr <-->|gRPC mutual TLS| Silo2
+    Flwr <-->|gRPC mutual TLS| Silo3
 
     %% Privacy Engine Details (Linked to a node for context)
     subgraph LocalEngine [🔒 Local Privacy Engine Per Node]
         direction TB
         Model[PyTorch / MONAI <br> 3D U-Net Model]:::privacy
-        DP[Opacus DP <br> epsilon=3.2, delta=1e-5]:::privacy
-        HE[TenSEAL CKKS <br> Ciphertext Serialization]:::privacy
+        DP["Opacus DP-SGD <br> target ε=3.2, δ=1e-5"]:::privacy
+        HE["TenSEAL CKKS <br> Enc(n·w), server adds ciphertexts"]:::privacy
         
         Model --> DP --> HE
     end
@@ -97,94 +97,76 @@ graph TD
 
 ## 🛠️ Tech Stack & Key Modules
 
-| Category | Technology | Usage & Purpose |
-| :--- | :--- | :--- |
-| **FL Orchestration** | **Flower (`flwr`)** | Manages decentralized training loops, broadcasting weights, and client parameter synchronization. |
-| **Deep Learning** | **PyTorch & MONAI** | 3D Encoder-Decoder U-Net for volumetric MRI brain tumor subregion segmentation (BraTS 2023). |
-| **Homomorphic Encryption** | **TenSEAL (CKKS Scheme)** | Encrypts weight updates into ciphertext (`N=8192, S=2^40`), allowing weighted averaging on encrypted data. |
-| **Differential Privacy** | **Opacus DP** | Injects Gaussian noise ($\varepsilon=3.2, \delta=10^{-5}$) to guarantee protection against model inversion attacks. |
-| **Transport Security** | **gRPC TLS v1.3** | Encrypted inter-node network communication authenticated via X.509 certificates. |
-| **Backend API** | **FastAPI & Uvicorn** | REST API endpoints, real-time WebSocket metric broadcasts (`/ws/metrics`), and 3D MRI slice sampling. |
-| **Frontend UI** | **React 18 & Recharts** | Real-time convergence loss graph, interactive 155-slice 3D MRI tumor slicer, and privacy audit log terminal. |
+| Category | Technology | What it does in FedMed | Code |
+| :--- | :--- | :--- | :--- |
+| **FL orchestration** | **Flower (`flwr`)** | Server + 3 hospital clients; sample-weighted FedAvg; round 1 waits for every hospital, later rounds tolerate one dropping out (`min_fit_clients=2`). | `backend/federated/server.py`, `strategy.py`, `client.py` |
+| **Model** | **PyTorch + MONAI** | 3D U-Net (residual units, instance norm), 4 MRI channels → 4 classes, DiceCE loss, 128³ patches. | `model.py`, `losses.py`, `dataset.py` |
+| **Evaluation** | **MONAI sliding window** | Whole-volume sliding-window inference; Dice on BraTS regions **WT / TC / ET** (background excluded), headline = their mean. | `metrics.py` |
+| **Homomorphic encryption** | **TenSEAL CKKS** | Hospitals send Enc(n_k·w_k) (N=8192, moduli [60,40,60], scale 2⁴⁰, 4,096 values per ciphertext). The server adds ciphertexts with the **public context only** and never sees a plaintext weight; hospitals decrypt the sum and divide by N. | `he.py` |
+| **Differential privacy** | **Opacus DP-SGD** | Per-sample gradient clipping + Gaussian noise on every hospital; noise calibrated so the **RDP accountant** reaches the target (ε, δ) = (3.2, 10⁻⁵) over the whole run; ε spent is logged every round. | `client.py` |
+| **Transport security** | **gRPC mutual TLS** | Server requires a CA-signed client certificate from every hospital (Flower's default is server-only TLS). | `mtls.py`, `backend/privacy/generate_certs.sh` |
+| **Backend API** | **FastAPI** | Launches real runs, streams the round log over WebSocket, privacy audit, MRI slices with predictions. | `backend/api.py`, `backend/viewer.py` |
+| **Frontend** | **React + Vite + Recharts** | Live Dice curves vs. centralized baseline, per-hospital telemetry, MRI viewer (ground truth vs. both models), privacy audit. | `frontend/src/components/` |
 
 ---
 
-## 🚀 Quick Start Guide
+## 🚀 Quick Start
 
-### 1. Prerequisites
-* **Python 3.10+** (Recommended Python 3.11)
-* **Node.js 18+** & npm
-
-### 2. Environment Setup
-
+### 1. Setup
 ```bash
-# Clone repository
-git clone https://github.com/laiba-razi/fedmed_group2.git
-cd fedmed_group2
-
-# Set up Python virtual environment
-python -m venv .venv
-
-# Windows PowerShell activation
-.venv\Scripts\activate
-
-# Install backend dependencies
+python -m venv .venv && source .venv/bin/activate     # Python 3.10–3.12 (TenSEAL)
 pip install -r requirements.txt
+backend/privacy/generate_certs.sh 3                    # CA, server cert, hospital1..3 client certs
+export FEDMED_DATASET_ROOT=/path/to/BraTS2023-GLI      # folder of BraTS-GLI-xxxxx-xxx/ case folders
 ```
 
-### 3. Run Backend API Server
-
+### 2. Train
 ```bash
-# Launch FastAPI backend server (Port 8000)
-python -m backend.api
+python -m backend.federated.centralized --epochs 20                # pooled baseline (upper bound)
+python launch_federated.py --rounds 20                              # FedAvg, mTLS
+python launch_federated.py --rounds 20 --he --name fl_he            # + CKKS encrypted aggregation
+python launch_federated.py --rounds 20 --he --dp --epsilon 3.2 --name fl_he_dp   # + DP-SGD
 ```
+Metrics go to `logs/<name>.json` (default `logs/fl_metrics.json`), checkpoints to `checkpoints/`.
+See [RUNNING_EXPERIMENTS.md](RUNNING_EXPERIMENTS.md) for running the full experiment on a Kaggle/Colab GPU.
 
-### 4. Run Frontend Application
-
+### 3. Dashboard
 ```bash
-# In a new terminal
-cd frontend
-npm install
-npm run dev
+python -m backend.api                      # http://127.0.0.1:8000
+cd frontend && npm install && npm run dev  # http://localhost:5173
 ```
-Open **`http://localhost:5173/`** in your browser to access the FedMed dashboard.
+
+No GPU or dataset? `python -m backend.privacy.generate_synthetic_brats --out datasets/synthetic_brats`
+creates small BraTS-format cases for smoke tests (not for reporting results).
 
 ---
 
-## 🧪 Testing & Verification
-
-Run the full integration test suite to verify dataset zero-overlap partitioning, parameter serialization, and checkpoint export:
+## 🧪 Tests
 
 ```bash
-python test_federated.py
+python -m pytest test_federated.py -v
 ```
-
-Expected Output:
-```text
-[PASS] Test 1 Passed: Dataset Partitioning Coverage & Zero-Overlap Verified.
-[PASS] Test 2 Passed: Model Parameter Serialization & Deserialization Verified.
-[PASS] Test 3 Passed: FedMedStrategy Aggregation & Checkpoint Export Verified.
-----------------------------------------------------------------------
-Ran 3 tests in 0.658s - OK
-```
-
----
-
-## 🔒 Security & Privacy Audit Capabilities
-
-1. **Homomorphic Ciphertext Inspector**: Visualizes raw PyTorch parameters transformed into unreadable TenSEAL CKKS hexadecimal ciphertext vectors (`0x7f8a9b...`).
-2. **Differential Privacy Bounds**: Verifies noise multiplier 1.1 and gradient norm clipping parameters.
-3. **HIPAA & GDPR Compliance Logger**: Real-time event log tracking mTLS handshakes, encryption passes, and zero plaintext exposure.
+9 tests: partitioning (disjoint, complete), BraTS region Dice conventions, plaintext FedAvg + checkpoint,
+**CKKS aggregation equals FedAvg and the server context cannot decrypt**, and **mutual TLS** (a CA-signed
+hospital connects; no certificate, a foreign-CA certificate, or plaintext is refused).
+See [tests/test_tls_security.md](tests/test_tls_security.md).
 
 ---
 
 ## 📊 Experimental Results
 
-| Metric | Centralized Baseline | FedMed Encrypted FedAvg | Result |
-| :--- | :--- | :--- | :--- |
-| **Global Dice Score** | **74.1%** | **73.5%** | $\Delta -0.6\%$ (Matches Baseline Target) |
-| **Global Train Loss** | 0.1702 | 0.1850 | Smooth Convergence |
-| **Raw MRI Data Shared** | 48.5 GB (1,251 Scans) | **0 Bytes** | **100% Patient Privacy Maintained** |
+Fill this table from `logs/centralized_metrics.json` and `logs/<run>.json` after running the experiments
+(numbers are mean region Dice on the pooled validation cases, sliding-window inference).
+
+| Setting | Global Dice (WT/TC/ET mean) | WT | TC | ET | Privacy |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| Centralized (pooled data) | _run_ | | | | none (data pooled) |
+| FedAvg | _run_ | | | | raw MRI never leaves hospitals |
+| FedAvg + CKKS | _run_ | | | | + server sees ciphertext only |
+| FedAvg + CKKS + DP-SGD | _run_ | | | | + (ε, δ)-DP, ε reported per round |
+
+Measured overhead of CKKS on the 4.8 M-parameter U-Net: see `he_ciphertext_mb`, `he_expansion` and
+`he_seconds` per hospital in the round log.
 
 ---
 
