@@ -6,6 +6,8 @@ Examples
     python launch_federated.py --he                          # + CKKS encrypted aggregation
     python launch_federated.py --he --dp --epsilon 3.2       # + Opacus DP-SGD
     python launch_federated.py --rounds 20 --epochs 2 --name fl_he_dp
+    python launch_federated.py --he --dp --init-checkpoint checkpoints/public_pretrained.pth \
+        --trainable head --lr 1e-3 --name ft_head_he_dp        # public pretraining + DP fine-tuning
 
 Metrics stream to logs/<name>.json and checkpoints go to checkpoints/<name>/ (defaults:
 logs/fl_metrics.json and checkpoints/, which the dashboard and viewer read).
@@ -48,6 +50,11 @@ def build_env(args) -> dict:
         "FEDMED_SERVER": args.address,
         "PYTHONUNBUFFERED": "1",
     })
+    if args.init_checkpoint:
+        env["FEDMED_INIT_CHECKPOINT"] = str(Path(args.init_checkpoint).resolve())
+    env["FEDMED_TRAINABLE"] = args.trainable
+    if args.lr is not None:
+        env["FEDMED_LR"] = str(args.lr)
     if args.name:
         env["FEDMED_METRICS_FILE"] = str(PROJECT_ROOT / "logs" / f"{args.name}.json")
         env["FEDMED_CHECKPOINT_DIR"] = str(PROJECT_ROOT / "checkpoints" / args.name)
@@ -139,6 +146,10 @@ def parse_args(argv=None):
     ap.add_argument("--address", default="127.0.0.1:8080")
     ap.add_argument("--name", default=None, help="run name: logs/<name>.json + checkpoints/<name>/")
     ap.add_argument("--gpus", type=int, default=1, help="spread hospitals over this many GPUs")
+    ap.add_argument("--init-checkpoint", default=None, help="start from this state_dict (e.g. public-pretrained)")
+    ap.add_argument("--trainable", choices=["all", "head"], default="all",
+                    help="'head' trains only the final output block (for DP fine-tuning)")
+    ap.add_argument("--lr", type=float, default=None, help="learning rate (default FEDMED_LR / 1e-4)")
     ap.add_argument("--tolerate-dropout", action="store_true",
                     help="keep training if a hospital process dies (default: stop the whole run)")
     ap.add_argument("--server-wait", type=float, default=5.0)

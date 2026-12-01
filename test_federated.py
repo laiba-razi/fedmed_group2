@@ -120,6 +120,82 @@ class TestFedMed(unittest.TestCase):
         self.assertNotIn("tenseal", sys.modules)
 
 
+class TestFineTuning(unittest.TestCase):
+    """Public pretraining + (DP) fine-tuning: data separation, head freezing, start checkpoint."""
+
+    def test_public_and_private_cases_are_disjoint_and_both_brats_namings_load(self):
+        from backend.federated import dataset as D
+        root = _TMP / "finetune_data"
+        def make(folder, pid, sep, names):
+            d = root / folder / pid
+            d.mkdir(parents=True, exist_ok=True)
+            for n in names + ["seg"]:
+                (d / f"{pid}{sep}{n}.nii.gz").write_bytes(b"")
+        for i in range(6):                                     # private: BraTS 2021 naming
+            make("private", f"BraTS2021_{i:05d}", "_", ["t1ce", "t1", "flair", "t2"])
+        for i in range(6, 10):                                 # public: BraTS 2023 naming
+            make("public", f"BraTS-GLI-{i:05d}-000", "-", ["t1c", "t1n", "t2f", "t2w"])
+        private = D.get_patient_files(root=root / "private", max_cases=0)
+        public = D.get_patient_files(root=root / "public", max_cases=0)
+        self.assertEqual((len(private), len(public)), (6, 4))
+        self.assertFalse({c["case_id"] for c in private} & {c["case_id"] for c in public})
+        self.assertTrue(private[0]["image"][0].endswith("_t1ce.nii.gz"))   # channel order t1c, t1n, t2f, t2w
+        self.assertTrue(private[0]["image"][2].endswith("_flair.nii.gz"))
+
+    def test_head_mode_trains_only_the_output_block(self):
+        from backend.federated.model import apply_trainable, head_module
+        model = create_model()
+        total = sum(p.numel() for p in model.parameters())
+        head = sum(p.numel() for p in head_module(model).parameters())
+        self.assertEqual(apply_trainable(model, "head"), head)
+        self.assertLess(head, total)
+        self.assertEqual(sum(p.numel() for p in model.parameters() if p.requires_grad), head)
+        self.assertEqual(apply_trainable(model, "all"), total)
+
+    def test_strategy_starts_from_init_checkpoint(self):
+        from backend.federated.strategy import FedMedStrategy
+        ref = create_model(seed=123)
+        ckpt = _TMP / "init.pth"
+        torch.save(ref.state_dict(), ckpt)
+        old = C.INIT_CHECKPOINT
+        C.INIT_CHECKPOINT = str(ckpt)
+        try:
+            strat = FedMedStrategy(he_enabled=False, metrics_file=_TMP / "logs" / "init.json")
+        finally:
+            C.INIT_CHECKPOINT = old
+        for a, b in zip(parameters_to_ndarrays(strat.initial_parameters), get_model_parameters(ref)):
+            np.testing.assert_array_equal(a, b)
+
+    def test_dp_sgd_on_head_only_updates_head_and_spends_budget(self):
+        import warnings
+        from opacus import PrivacyEngine
+        from backend.federated.model import apply_trainable, head_module
+        model = create_model()
+        apply_trainable(model, "head")
+        before = {n: p.detach().clone() for n, p in model.named_parameters()}
+        x = torch.randn(8, 4, 16, 16, 16)
+        y = torch.randint(0, 4, (8, 1, 16, 16, 16)).float()
+        loader = torch.utils.data.DataLoader(torch.utils.data.TensorDataset(x, y), batch_size=2)
+        opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-2)
+        engine = PrivacyEngine(accountant="rdp")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            module, opt, loader = engine.make_private_with_epsilon(
+                module=model, optimizer=opt, data_loader=loader, target_epsilon=3.2, target_delta=1e-5,
+                epochs=1, max_grad_norm=1.0, grad_sample_mode="functorch", poisson_sampling=False)
+        from backend.federated.losses import get_loss_function
+        loss_fn = get_loss_function()
+        for xb, yb in loader:
+            opt.zero_grad()
+            loss_fn(module(xb), yb).backward()
+            opt.step()
+        head_names = {f"model.{len(model.model) - 1}.{n}" for n, _ in head_module(model).named_parameters()}
+        for n, p in model.named_parameters():
+            changed = not torch.equal(before[n], p.detach())
+            self.assertEqual(changed, n in head_names, n)
+        self.assertGreater(engine.get_epsilon(1e-5), 0)
+
+
 class TestMutualTLS(unittest.TestCase):
     """A gRPC server configured like the Flower server (via mtls.enforce_client_auth)."""
 

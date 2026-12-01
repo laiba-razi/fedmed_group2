@@ -28,7 +28,7 @@ from backend.federated import config as C
 from backend.federated.dataset import get_client_dataloader
 from backend.federated.losses import get_loss_function
 from backend.federated.metrics import evaluate_model
-from backend.federated.model import create_model
+from backend.federated.model import apply_trainable, create_model
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("FedMedClient")
@@ -77,13 +77,14 @@ class FedMedClient(fl.client.NumPyClient):
         logger.info(f"Hospital {client_id + 1}/{num_clients} on {self.device} (HE={he_enabled}, DP={dp_enabled})")
 
         self.model = create_model().to(self.device)          # plain nn.Module: weights live here
+        self.num_trainable = apply_trainable(self.model, C.TRAINABLE)   # "head" freezes all but the output block
         self.loss_function = get_loss_function()
         self.train_loader, self.val_loader = get_client_dataloader(client_id=client_id, num_clients=num_clients)
         self.num_train = len(self.train_loader.dataset)
         self.num_val = len(self.val_loader.dataset)
         self.templates = get_model_parameters(self.model)    # shapes/dtypes for HE unpacking
 
-        self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=C.LEARNING_RATE)
+        self.optimizer = torch.optim.AdamW([p for p in self.model.parameters() if p.requires_grad], lr=C.LEARNING_RATE)
         self.train_module = self.model
         self.privacy_engine = None
         if dp_enabled:
@@ -158,6 +159,7 @@ class FedMedClient(fl.client.NumPyClient):
 
         metrics = {
             "client_id": self.client_id,
+            "trainable_params": self.num_trainable,
             "train_loss": float(np.mean(epoch_losses)),
             "num_train": self.num_train,
             "train_seconds": round(time.time() - t0, 2),

@@ -43,6 +43,8 @@ from backend.federated.config import (
     MODALITIES,
     NUM_CLIENTS,
     NUM_WORKERS,
+    PUBLIC_CASES,
+    PUBLIC_DATASET_ROOT,
     RANDOM_SEED,
     TEST_FRACTION,
 )
@@ -215,3 +217,20 @@ def get_centralized_dataloaders(num_clients: int = NUM_CLIENTS, batch_size: int 
 def get_val_cases(num_clients: int = NUM_CLIENTS, seed: int = RANDOM_SEED) -> list:
     patients = get_patient_files()
     return [c for cid in range(num_clients) for c in split_client(cid, num_clients, seed, patients=patients)[1]]
+
+
+def get_public_cases(max_cases: int = None) -> list:
+    """Public pretraining cases (separate folder; disjoint from every hospital and the test set)."""
+    max_cases = PUBLIC_CASES if max_cases is None else max_cases
+    return get_patient_files(root=PUBLIC_DATASET_ROOT, max_cases=max_cases)
+
+
+def get_public_dataloaders(batch_size: int = BATCH_SIZE, num_workers: int = NUM_WORKERS, seed: int = RANDOM_SEED):
+    """85/15 train/val split of the public cases, for pretraining."""
+    cases = get_public_cases()
+    n_train = max(1, int(round(0.85 * len(cases))))
+    g = torch.Generator().manual_seed(seed + 2000)
+    order = torch.randperm(len(cases), generator=g).tolist()
+    train_data, val_data = [cases[i] for i in order[:n_train]], [cases[i] for i in order[n_train:]]
+    print(f"Public pretraining: {len(train_data)} train / {len(val_data)} val cases")
+    return _loaders(train_data, val_data, batch_size, num_workers)

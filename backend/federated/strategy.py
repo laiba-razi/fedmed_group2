@@ -51,8 +51,14 @@ class FedMedStrategy(fl.server.strategy.FedAvg):
                  min_fit_clients: int = C.MIN_FIT_CLIENTS,
                  min_evaluate_clients: int = C.MIN_EVALUATE_CLIENTS,
                  min_available_clients: int = C.MIN_AVAILABLE_CLIENTS, **kwargs):
-        # Every hospital starts from the same seeded weights, sent in plaintext in round 1.
-        kwargs.setdefault("initial_parameters", ndarrays_to_parameters(get_model_parameters(create_model())))
+        # Every hospital starts from the same weights, sent in plaintext in round 1: seeded random
+        # init, or a checkpoint (e.g. pretrained on public data) when FEDMED_INIT_CHECKPOINT is set.
+        start = create_model()
+        if C.INIT_CHECKPOINT:
+            from backend.federated.model import load_checkpoint
+            load_checkpoint(start, C.INIT_CHECKPOINT)
+            logger.info(f"Federated training starts from {C.INIT_CHECKPOINT}")
+        kwargs.setdefault("initial_parameters", ndarrays_to_parameters(get_model_parameters(start)))
         super().__init__(fraction_fit=fraction_fit, fraction_evaluate=fraction_evaluate,
                          min_fit_clients=min_fit_clients, min_evaluate_clients=min_evaluate_clients,
                          min_available_clients=min_available_clients, **kwargs)

@@ -43,6 +43,12 @@ MODALITIES = ["t1c", "t1n", "t2f", "t2w"]
 # Fraction of cases held out as a TEST set: no hospital trains or selects models on them.
 TEST_FRACTION = _env_float("FEDMED_TEST_FRACTION", 0.15)
 
+# PUBLIC data: BraTS cases that belong to no hospital and are disjoint from the private
+# cases above (incl. the test cases). Used only to pretrain a starting model; hospitals then
+# fine-tune it (optionally with DP). Kept in a separate folder so the private split is unchanged.
+PUBLIC_DATASET_ROOT = Path(_env("FEDMED_PUBLIC_ROOT", str(PROJECT_ROOT / "datasets" / "public")))
+PUBLIC_CASES = _env_int("FEDMED_PUBLIC_CASES", 0)          # 0 = every case in PUBLIC_DATASET_ROOT
+
 # BraTS 2023 GLI labels: 0 background, 1 NETC (necrotic core), 2 SNFH (edema), 3 ET (enhancing)
 # Evaluation regions (BraTS standard): WT = 1+2+3, TC = 1+3, ET = 3
 NUM_CLASSES = 4
@@ -62,6 +68,12 @@ BATCH_SIZE = _env_int("FEDMED_BATCH", 1)
 NUM_WORKERS = _env_int("FEDMED_WORKERS", 0)
 CACHE_RATE = _env_float("FEDMED_CACHE_RATE", 0.1)
 LEARNING_RATE = _env_float("FEDMED_LR", 1e-4)
+# Federated starting point: "" = random init, else a state_dict (e.g. the public-pretrained model)
+INIT_CHECKPOINT = _env("FEDMED_INIT_CHECKPOINT", "")
+# Which parameters hospitals train: "all", or "head" = only the final output block
+# (model.model[2]: 3,897 of 4.8 M params). Used for DP fine-tuning, where DP noise grows with
+# the number of trainable parameters.
+TRAINABLE = _env("FEDMED_TRAINABLE", "all")
 NUM_EPOCHS = _env_int("FEDMED_EPOCHS", 5)          # centralized baseline epochs
 SW_OVERLAP = _env_float("FEDMED_SW_OVERLAP", 0.25)  # sliding-window inference overlap
 RANDOM_SEED = 42
@@ -116,11 +128,13 @@ CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
 BEST_MODEL_NAME = "best_model.pth"
 BEST_MODEL_PATH = CHECKPOINT_DIR / BEST_MODEL_NAME
 CENTRALIZED_MODEL_PATH = CHECKPOINT_DIR / "centralized_best.pth"
+PUBLIC_PRETRAINED_PATH = CHECKPOINT_DIR / "public_pretrained.pth"
 
 METRICS_DIR = Path(_env("FEDMED_LOGS_DIR", str(PROJECT_ROOT / "logs")))
 METRICS_DIR.mkdir(parents=True, exist_ok=True)
 METRICS_FILE = Path(_env("FEDMED_METRICS_FILE", str(METRICS_DIR / "fl_metrics.json")))
 CENTRALIZED_METRICS_FILE = METRICS_DIR / "centralized_metrics.json"
+PUBLIC_PRETRAIN_METRICS_FILE = METRICS_DIR / "public_pretrain_metrics.json"
 
 PROJECT_NAME = "FedMed"
 VERSION = "2.0.0"
@@ -138,4 +152,6 @@ def privacy_settings() -> dict:
         "dp_target_delta": DP_TARGET_DELTA,
         "dp_max_grad_norm": DP_MAX_GRAD_NORM,
         "mtls_enabled": MTLS_ENABLED,
+        "init_checkpoint": INIT_CHECKPOINT,
+        "trainable": TRAINABLE,
     }

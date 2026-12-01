@@ -36,6 +36,28 @@ def count_parameters(model: torch.nn.Module) -> int:
     return sum(p.numel() for p in model.parameters())
 
 
+def head_module(model: torch.nn.Module) -> torch.nn.Module:
+    """The final output block of MONAI's UNet: last up-convolution + output conv (3,897 params)."""
+    return model.model[-1]
+
+
+def apply_trainable(model: torch.nn.Module, mode: str = "all") -> int:
+    """Freeze everything except the chosen part. Returns the number of trainable parameters."""
+    if mode not in ("all", "head"):
+        raise ValueError(f"trainable must be 'all' or 'head', got {mode!r}")
+    for p in model.parameters():
+        p.requires_grad = mode == "all"
+    if mode == "head":
+        for p in head_module(model).parameters():
+            p.requires_grad = True
+    return sum(p.numel() for p in model.parameters() if p.requires_grad)
+
+
+def load_checkpoint(model: torch.nn.Module, path) -> torch.nn.Module:
+    model.load_state_dict(torch.load(path, map_location="cpu"))
+    return model
+
+
 if __name__ == "__main__":
     model = create_model()
     x = torch.randn(1, IN_CHANNELS, *IMAGE_SIZE)

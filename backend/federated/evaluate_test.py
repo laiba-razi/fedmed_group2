@@ -6,7 +6,8 @@ script scores each SELECTED model once on test cases that no hospital trained on
 and no selection step ever looked at, so the reported numbers are unbiased.
 
     python -m backend.federated.evaluate_test --runs fl_plain fl_he fl_he_dp
-        centralized : checkpoints/centralized_best.pth
+        centralized       : checkpoints/centralized_best.pth
+        public_pretrained : checkpoints/public_pretrained.pth
         <run>       : checkpoints/<run>/best_model.pth   (written by launch_federated.py --name <run>)
 Writes logs/test_results.json.
 """
@@ -31,6 +32,8 @@ logger = logging.getLogger("FedMedTest")
 def checkpoint_for(run: str):
     if run == "centralized":
         return C.CENTRALIZED_MODEL_PATH
+    if run == "public_pretrained":
+        return C.PUBLIC_PRETRAINED_PATH
     return C.CHECKPOINT_DIR / run / C.BEST_MODEL_NAME
 
 
@@ -65,5 +68,6 @@ if __name__ == "__main__":
     ap.add_argument("--runs", nargs="+", default=["fl_plain", "fl_he", "fl_he_dp"],
                     help="federated run names (launch_federated.py --name)")
     ap.add_argument("--no-centralized", action="store_true")
+    ap.add_argument("--out", default="test_results.json", help="file name under logs/")
     a = ap.parse_args()
-    main(([] if a.no_centralized else ["centralized"]) + a.runs)
+    main(([] if a.no_centralized else ["centralized"]) + a.runs, out_file=C.METRICS_DIR / a.out)
