@@ -155,18 +155,25 @@ See [tests/test_tls_security.md](tests/test_tls_security.md).
 
 ## 📊 Experimental Results
 
-Fill this table from `logs/centralized_metrics.json` and `logs/<run>.json` after running the experiments
-(numbers are mean region Dice on the pooled validation cases, sliding-window inference).
+**Setup** (Kaggle, 2× T4): BraTS 2021 training cases (the same patients as the BraTS 2023 GLI training set),
+240-case seeded subset → **36 held-out test cases** (no hospital ever sees them) + 3 hospitals × (54 train / 14 val).
+3D U-Net (4.8 M params), 128³ patches, sliding-window inference, Dice on BraTS regions WT/TC/ET.
+Same budget for every setting: 15 epochs centralized vs 15 rounds × 1 local epoch federated.
+Each model is selected on validation and scored **once** on the test cases.
 
-| Setting | Global Dice (WT/TC/ET mean) | WT | TC | ET | Privacy |
+| Setting | TEST Dice (mean) | WT | TC | ET | Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| Centralized (pooled data) | _run_ | | | | none (data pooled) |
-| FedAvg | _run_ | | | | raw MRI never leaves hospitals |
-| FedAvg + CKKS | _run_ | | | | + server sees ciphertext only |
-| FedAvg + CKKS + DP-SGD | _run_ | | | | + (ε, δ)-DP, ε reported per round |
+| Centralized (pooled data) | **0.743** | 0.841 | 0.706 | 0.683 | upper bound; data leaves hospitals |
+| FedAvg (mTLS) | 0.645 | 0.750 | 0.625 | 0.560 | raw MRI never leaves a hospital |
+| FedAvg + CKKS | **0.657** | 0.776 | 0.640 | 0.555 | server only sees ciphertext; 154 MB/hospital/round (8× plaintext), +8% wall time |
+| FedAvg + CKKS + DP-SGD (ε = 3.2, δ = 1e-5) | 0.013 | 0.023 | 0.013 | 0.004 | model does not learn: see below |
 
-Measured overhead of CKKS on the 4.8 M-parameter U-Net: see `he_ciphertext_mb`, `he_expansion` and
-`he_seconds` per hospital in the round log.
+**Findings**
+- **Encryption is free in accuracy**: CKKS aggregation matches plaintext FedAvg (difference within run-to-run noise; unit test: max error 1e-8). Cost: 154 MB per hospital per round, 6 s to encrypt, 2 s to aggregate, 42 vs 39 min total.
+- **The federated gap is mostly optimisation budget**: both FL runs were still improving at round 15. Each round advances the averaged model by ~54 steps vs 162 per centralized epoch, so FL had about a third of the sequential updates.
+- **DP-SGD at ε = 3.2 destroys utility at this data scale**: with batch size 1, per-step Gaussian noise (σ·C = 1.06) is as large as the clipped gradient itself, and the noise vector's norm is ≈ √(4.8 M params) ≈ 2,300× larger than that. With only 54 patients per hospital there are no large batches to average it out. ε was accounted exactly (1.34 → 3.20 over 15 rounds). Useful DP here needs far more patients per hospital, client-level DP across many hospitals, or DP on a small subset of parameters.
+
+Raw numbers: `logs/results_summary.md`, `logs/test_results.json`, per-round logs in `logs/<run>.json`.
 
 ---
 
