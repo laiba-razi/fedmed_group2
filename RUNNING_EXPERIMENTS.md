@@ -37,7 +37,7 @@ A full pass over 1,251 volumes is slow, mostly because of NIfTI decompression. O
 
 ```bash
 export FEDMED_MAX_CASES=300     # seeded subset: 100 cases per hospital, 80/20 train/val
-export FEDMED_WORKERS=2         # DataLoader workers per process
+export FEDMED_WORKERS=0         # keep 0 on Kaggle: forked DataLoader workers aborted there (CUDA + fork)
 export FEDMED_CACHE_RATE=0.3    # cache decoded volumes in RAM (raise if memory allows)
 ```
 
