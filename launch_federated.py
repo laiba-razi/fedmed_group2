@@ -76,13 +76,36 @@ def launch(args) -> int:
             [sys.executable, "-m", "backend.federated.client", "--client-id", str(i),
              "--num-clients", str(args.clients), "--num-rounds", str(args.rounds), "--epochs", str(args.epochs)],
             cwd=PROJECT_ROOT, env=client_env)))
+    def stop_all():
+        for _, p in procs:
+            if p.poll() is None:
+                p.terminate()
+        for _, p in procs:
+            try:
+                p.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                p.kill()
+
     try:
-        codes = {name: p.wait() for name, p in procs}
+        while procs[0][1].poll() is None:                      # until the server finishes
+            crashed = [(n, p.returncode) for n, p in procs[1:] if p.poll() not in (None, 0)]
+            if crashed and not args.tolerate_dropout:
+                logger.error(f"Hospital process crashed {crashed}: stopping the run (use --tolerate-dropout "
+                             f"to let the remaining hospitals continue).")
+                stop_all()
+                logger.info(f"Exit codes: { {n: p.returncode for n, p in procs} }")
+                return 1
+            time.sleep(2)
+        for _, p in procs[1:]:                                  # hospitals exit right after the server
+            try:
+                p.wait(timeout=120)
+            except subprocess.TimeoutExpired:
+                p.terminate()
     except KeyboardInterrupt:
         logger.info("Stopping...")
-        for _, p in procs:
-            p.terminate()
+        stop_all()
         return 130
+    codes = {name: p.returncode for name, p in procs}
     logger.info(f"Exit codes: {codes}")
     return 0 if codes["server"] == 0 else 1
 
@@ -107,6 +130,8 @@ def parse_args(argv=None):
     ap.add_argument("--address", default="127.0.0.1:8080")
     ap.add_argument("--name", default=None, help="run name: logs/<name>.json + checkpoints/<name>/")
     ap.add_argument("--gpus", type=int, default=1, help="spread hospitals over this many GPUs")
+    ap.add_argument("--tolerate-dropout", action="store_true",
+                    help="keep training if a hospital process dies (default: stop the whole run)")
     ap.add_argument("--server-wait", type=float, default=5.0)
     return ap.parse_args(argv)
 
