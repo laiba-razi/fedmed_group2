@@ -94,6 +94,7 @@ def launch(args) -> int:
                              f"to let the remaining hospitals continue).")
                 stop_all()
                 logger.info(f"Exit codes: { {n: p.returncode for n, p in procs} }")
+                explain_signals(dict(crashed))
                 return 1
             time.sleep(2)
         for _, p in procs[1:]:                                  # hospitals exit right after the server
@@ -107,7 +108,15 @@ def launch(args) -> int:
         return 130
     codes = {name: p.returncode for name, p in procs}
     logger.info(f"Exit codes: {codes}")
+    explain_signals(codes)
     return 0 if codes["server"] == 0 else 1
+
+
+def explain_signals(codes: dict) -> None:
+    killed = [n for n, c in codes.items() if c == -9]
+    if killed:
+        logger.error(f"{killed} killed by SIGKILL: almost always the Linux out-of-memory killer (RAM exhausted). "
+                     f"Lower MAX_CASES / FEDMED_CACHE_RATE, or check per-process peak_rss_mb in the round log.")
 
 
 def launch_simulation(num_clients: int = 3, num_rounds: int = 5, local_epochs: int = 1,

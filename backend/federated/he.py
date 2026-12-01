@@ -13,8 +13,11 @@ Protocol (one round):
   hospital (next)   : decrypts the sum and divides by N = Σ_k n_k -> FedAvg weights.
 
 Because the weighting by n_k happens before encryption, the server only needs
-ciphertext + ciphertext (no multiplication), so a small modulus chain is enough
-([60, 40, 60] bits, 128-bit security at N = 8192).
+ciphertext + ciphertext (no multiplication, so no rescaling), and one 60-bit data
+prime plus the 60-bit special prime is enough: moduli [60, 60] = 120 bits, well
+under the 218-bit limit for 128-bit security at N = 8192. That makes each
+ciphertext half the size of a [60, 40, 60] chain at the same accuracy (~1e-8):
+about 154 MB per hospital per round for the 4.8 M-parameter U-Net.
 
 Process isolation: TenSEAL is never imported in the training/server process. All
 CKKS operations run in a helper interpreter that loads only TenSEAL + NumPy
@@ -107,6 +110,22 @@ def _call(op: str, *args):
     return _worker.call(op, *args)
 
 
+def peak_rss_mb(pid=None) -> float:
+    """Peak resident memory (VmHWM) of a process in MB; this process if pid is None."""
+    try:
+        for line in open(f"/proc/{pid or 'self'}/status"):
+            if line.startswith("VmHWM:"):
+                return round(int(line.split()[1]) / 1024, 1)
+    except OSError:
+        pass
+    return 0.0
+
+
+def helper_peak_rss_mb() -> float:
+    """Peak memory of this process's TenSEAL helper (0 if it was never started)."""
+    return peak_rss_mb(_worker.proc.pid) if _worker is not None and _worker.proc.poll() is None else 0.0
+
+
 # ------------------------------------------------------------------ keys
 @dataclass(frozen=True)
 class CKKSContext:
@@ -190,16 +209,41 @@ def _slots() -> int:
     return C.HE_POLY_MODULUS_DEGREE // 2
 
 
-def _to_bytes(parts: Sequence[np.ndarray]) -> List[bytes]:
-    return [p.tobytes() if isinstance(p, np.ndarray) else bytes(p) for p in parts]
+# ------------------------------------------------------------------ bulk data via files
+def _tmpdir():
+    """Scratch space for ciphertext files (FEDMED_HE_TMP, else the system temp dir)."""
+    import tempfile
+    return tempfile.TemporaryDirectory(prefix="fedmed_he_", dir=os.environ.get("FEDMED_HE_TMP") or None)
+
+
+def _write_payload(path: str, parts) -> None:
+    """Write ciphertext arrays as length-prefixed records without copying them."""
+    with open(path, "wb") as f:
+        for part in parts:
+            buf = memoryview(np.ascontiguousarray(part, dtype=np.uint8)) if isinstance(part, np.ndarray) else memoryview(part)
+            f.write(struct.pack("<Q", buf.nbytes))
+            f.write(buf)
+
+
+def _read_payload(path: str) -> List[np.ndarray]:
+    out = []
+    with open(path, "rb") as f:
+        while True:
+            header = f.read(8)
+            if not header:
+                return out
+            out.append(np.frombuffer(f.read(struct.unpack("<Q", header)[0]), dtype=np.uint8))
 
 
 def encrypt_weighted(ctx: CKKSContext, arrays: Sequence[np.ndarray], weight: float) -> Tuple[List[np.ndarray], EncryptionStats]:
     """Return Enc(weight * w) as a list of uint8 arrays (one serialized ciphertext each)."""
     t0 = time.time()
     flat = flatten(arrays) * float(weight)
-    blobs = _call("encrypt", ctx.path, flat, _slots())
-    payload = [np.frombuffer(b, dtype=np.uint8) for b in blobs]
+    with _tmpdir() as d:
+        values, out = os.path.join(d, "values.npy"), os.path.join(d, "enc.bin")
+        np.save(values, flat)
+        _call("encrypt", ctx.path, values, out, _slots())
+        payload = _read_payload(out)
     stats = EncryptionStats(
         num_values=int(flat.size),
         num_ciphertexts=len(payload),
@@ -210,11 +254,24 @@ def encrypt_weighted(ctx: CKKSContext, arrays: Sequence[np.ndarray], weight: flo
     return payload, stats
 
 
-def aggregate_ciphertexts(public_ctx: CKKSContext, client_payloads: Sequence[Sequence[np.ndarray]]) -> Tuple[List[np.ndarray], float]:
-    """Server side: slot-wise homomorphic sum of every client's ciphertexts (no decryption)."""
+def aggregate_ciphertexts(public_ctx: CKKSContext, client_payloads) -> Tuple[List[np.ndarray], float]:
+    """Server side: slot-wise homomorphic sum of every client's ciphertexts (no decryption).
+
+    `client_payloads` may be a generator: each client's payload is written to disk and
+    released before the next one is materialized, so peak memory stays ~one update.
+    """
     t0 = time.time()
-    summed = _call("aggregate", public_ctx.path, [_to_bytes(p) for p in client_payloads])
-    return [np.frombuffer(b, dtype=np.uint8) for b in summed], time.time() - t0
+    with _tmpdir() as d:
+        paths = []
+        for i, payload in enumerate(client_payloads):
+            path = os.path.join(d, f"client{i}.bin")
+            _write_payload(path, payload)
+            paths.append(path)
+            del payload
+        out = os.path.join(d, "sum.bin")
+        _call("aggregate", public_ctx.path, paths, out)
+        summed = _read_payload(out)
+    return summed, time.time() - t0
 
 
 def decrypt_average(ctx: CKKSContext, payload: Sequence[np.ndarray], total_weight: float,
@@ -223,15 +280,27 @@ def decrypt_average(ctx: CKKSContext, payload: Sequence[np.ndarray], total_weigh
     if total_weight <= 0:
         raise ValueError("total_weight must be positive")
     n_values = int(sum(np.prod(t.shape) for t in templates))
-    flat = _call("decrypt", ctx.path, _to_bytes(payload), n_values) / float(total_weight)
+    with _tmpdir() as d:
+        enc, out = os.path.join(d, "enc.bin"), os.path.join(d, "values.npy")
+        _write_payload(enc, payload)
+        _call("decrypt", ctx.path, enc, n_values, out)
+        flat = np.load(out) / float(total_weight)
     return unflatten(flat, templates)
 
 
 def try_decrypt(ctx: CKKSContext, part: np.ndarray) -> np.ndarray:
     """Decrypt one ciphertext with `ctx`. Raises if the context holds no secret key."""
-    return _call("decrypt", ctx.path, _to_bytes([part]), _slots())
+    with _tmpdir() as d:
+        enc, out = os.path.join(d, "enc.bin"), os.path.join(d, "values.npy")
+        _write_payload(enc, [part])
+        _call("decrypt", ctx.path, enc, 1, out)
+        return np.load(out)
 
 
 def encrypt_sample(ctx: CKKSContext, values: Sequence[float]) -> bytes:
     """Encrypt a few values (for showing a real ciphertext in the audit page)."""
-    return _call("encrypt", ctx.path, np.asarray(values, dtype=np.float64), _slots())[0]
+    with _tmpdir() as d:
+        src, out = os.path.join(d, "values.npy"), os.path.join(d, "enc.bin")
+        np.save(src, np.asarray(values, dtype=np.float64))
+        _call("encrypt", ctx.path, src, out, _slots())
+        return _read_payload(out)[0].tobytes()

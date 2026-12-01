@@ -8,8 +8,10 @@ with "failed to save proto". So every TenSEAL operation runs HERE, in a separate
 interpreter that imports nothing but TenSEAL and NumPy, and the training/server
 processes talk to it over a pipe (backend/federated/he.py does the talking).
 
-Wire format: 8-byte little-endian length + pickle, in both directions.
-Request:  (op_name, args_tuple)       Response: ("ok", result) or ("err", message)
+Control messages go over the pipe (8-byte little-endian length + pickle). Bulk
+data never does: ciphertexts are streamed through files, one ciphertext at a
+time, so neither process ever holds a whole update (or three of them) twice in
+memory. A ciphertext file is a sequence of records: 8-byte length + bytes.
 """
 
 import pickle
@@ -27,6 +29,22 @@ def _ctx(path):
         with open(path, "rb") as f:
             _contexts[path] = ts.context_from(f.read())
     return _contexts[path]
+
+
+def read_records(f):
+    """Yield the byte records of an open ciphertext file, one at a time."""
+    while True:
+        header = f.read(8)
+        if not header:
+            return
+        if len(header) < 8:
+            raise ValueError("truncated ciphertext file")
+        yield f.read(struct.unpack("<Q", header)[0])
+
+
+def write_record(f, blob):
+    f.write(struct.pack("<Q", len(blob)))
+    f.write(blob)
 
 
 def op_generate_keys(secret_path, public_path, poly_modulus_degree, coeff_mod_bit_sizes, scale_bits):
@@ -47,32 +65,60 @@ def op_has_secret_key(path):
     return bool(_ctx(path).has_secret_key())
 
 
-def op_encrypt(path, flat, slots):
-    ctx = _ctx(path)
-    flat = np.asarray(flat, dtype=np.float64)
-    return [ts.ckks_vector(ctx, flat[i:i + slots].tolist()).serialize() for i in range(0, flat.size, slots)]
+def op_encrypt(ctx_path, values_npy, out_path, slots):
+    """Encrypt a float64 .npy vector into out_path, `slots` values per ciphertext."""
+    ctx = _ctx(ctx_path)
+    flat = np.load(values_npy, mmap_mode="r")
+    count = 0
+    with open(out_path, "wb") as out:
+        for i in range(0, flat.shape[0], slots):
+            write_record(out, ts.ckks_vector(ctx, np.asarray(flat[i:i + slots], dtype=np.float64).tolist()).serialize())
+            count += 1
+    return count
 
 
-def op_aggregate(path, client_payloads):
-    ctx = _ctx(path)
-    lengths = {len(p) for p in client_payloads}
-    if len(lengths) != 1:
-        raise ValueError(f"Clients sent different numbers of ciphertexts: {sorted(lengths)}")
-    out = []
-    for parts in zip(*client_payloads):
-        acc = ts.ckks_vector_from(ctx, parts[0])
-        for part in parts[1:]:
-            acc += ts.ckks_vector_from(ctx, part)
-        out.append(acc.serialize())
-    return out
+def op_aggregate(ctx_path, in_paths, out_path):
+    """Slot-wise sum of several ciphertext files, streamed one ciphertext per client at a time."""
+    ctx = _ctx(ctx_path)
+    files = [open(p, "rb") for p in in_paths]
+    count = 0
+    try:
+        streams = [read_records(f) for f in files]
+        with open(out_path, "wb") as out:
+            while True:
+                parts = [next(s, None) for s in streams]
+                if all(p is None for p in parts):
+                    break
+                if any(p is None for p in parts):
+                    raise ValueError("clients sent different numbers of ciphertexts")
+                acc = ts.ckks_vector_from(ctx, parts[0])
+                for part in parts[1:]:
+                    acc += ts.ckks_vector_from(ctx, part)
+                write_record(out, acc.serialize())
+                count += 1
+    finally:
+        for f in files:
+            f.close()
+    return count
 
 
-def op_decrypt(path, parts, n_values):
-    ctx = _ctx(path)
-    values = []
-    for part in parts:
-        values.extend(ts.ckks_vector_from(ctx, part).decrypt())
-    return np.asarray(values[:n_values], dtype=np.float64)
+def op_decrypt(ctx_path, in_path, n_values, out_npy):
+    """Decrypt a ciphertext file into a float64 .npy vector of the first n_values slots."""
+    ctx = _ctx(ctx_path)
+    out = np.empty(n_values, dtype=np.float64)
+    filled = 0
+    with open(in_path, "rb") as f:
+        for blob in read_records(f):
+            if filled >= n_values:
+                break
+            vals = ts.ckks_vector_from(ctx, blob).decrypt()
+            take = min(len(vals), n_values - filled)
+            out[filled:filled + take] = vals[:take]
+            filled += take
+    if filled < n_values:
+        raise ValueError(f"ciphertexts hold {filled} values, expected {n_values}")
+    np.save(out_npy, out)
+    return filled
 
 
 OPS = {name[3:]: fn for name, fn in globals().items() if name.startswith("op_")}

@@ -170,8 +170,14 @@ class FedMedClient(fl.client.NumPyClient):
         if self.he_ctx is not None:
             payload, stats = self.he.encrypt_weighted(self.he_ctx, weights, self.num_train)
             metrics.update(stats.as_metrics())
+            metrics.update(self._memory())
             return payload, self.num_train, metrics
+        metrics.update(self._memory())
         return weights, self.num_train, metrics
+
+    def _memory(self) -> Dict[str, float]:
+        from backend.federated.he import helper_peak_rss_mb, peak_rss_mb
+        return {"peak_rss_mb": peak_rss_mb(), "he_helper_peak_rss_mb": helper_peak_rss_mb()}
 
     # ---------------------------------------------------------------- evaluate
     def evaluate(self, parameters, config) -> Tuple[float, int, Dict]:

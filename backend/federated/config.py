@@ -94,7 +94,7 @@ GRPC_MAX_MESSAGE_LENGTH = _env_int("FEDMED_GRPC_MAX_BYTES", 2_000_000_000)
 # Homomorphic encryption (TenSEAL CKKS) of client updates; server aggregates ciphertexts only.
 HE_ENABLED = _env_bool("FEDMED_HE", False)
 HE_POLY_MODULUS_DEGREE = _env_int("FEDMED_HE_POLY", 8192)     # -> 4096 slots per ciphertext
-HE_COEFF_MOD_BIT_SIZES = list(_env_tuple("FEDMED_HE_COEFF", (60, 40, 60)))
+HE_COEFF_MOD_BIT_SIZES = list(_env_tuple("FEDMED_HE_COEFF", (60, 60)))   # 1 data prime + special prime: additions only
 HE_GLOBAL_SCALE_BITS = _env_int("FEDMED_HE_SCALE_BITS", 40)
 KEYS_DIR = Path(_env("FEDMED_KEYS_DIR", str(PROJECT_ROOT / "backend" / "privacy" / ".keys")))
 

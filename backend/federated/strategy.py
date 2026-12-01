@@ -117,7 +117,8 @@ class FedMedStrategy(fl.server.strategy.FedAvg):
             entry["dp_epsilon"] = max(eps)          # worst-case hospital
 
         if self.he_enabled:
-            payloads = [parameters_to_ndarrays(r.parameters) for _, r in results]
+            # generator: decode one hospital's ciphertexts at a time (they're ~140 MB each)
+            payloads = (parameters_to_ndarrays(r.parameters) for _, r in results)
             summed, seconds = self.he.aggregate_ciphertexts(self.he_ctx, payloads)
             self.weight_total, self.params_format = float(total), "ckks"
             sizes = [float(r.metrics.get("he_ciphertext_mb", 0.0)) for _, r in results]
@@ -134,6 +135,9 @@ class FedMedStrategy(fl.server.strategy.FedAvg):
             if aggregated is not None:
                 self._save_checkpoint(parameters_to_ndarrays(aggregated), server_round)
 
+        from backend.federated.he import helper_peak_rss_mb, peak_rss_mb
+        entry["server_peak_rss_mb"] = peak_rss_mb()
+        entry["server_he_helper_peak_rss_mb"] = helper_peak_rss_mb()
         self._export_metrics_json(status="running")
         return aggregated, {"train_loss": entry["train_loss"]}
 
