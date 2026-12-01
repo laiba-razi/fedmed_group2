@@ -51,7 +51,7 @@ def _sample_ciphertext(n_values: int = 8) -> Optional[dict]:
         ctx = he.load_context(secret)
         state = torch.load(C.BEST_MODEL_PATH, map_location="cpu")
         first = next(iter(state.values())).flatten()[:n_values].double().numpy()
-        blob = he.ts.ckks_vector(ctx, first.tolist()).serialize()
+        blob = he.encrypt_sample(ctx, first.tolist())
         return {"plaintext": [round(float(x), 4) for x in first],
                 "ciphertext_hex": [blob[i:i + 32].hex() for i in range(64, 64 + 4 * 32, 32)],
                 "ciphertext_bytes": len(blob)}
@@ -127,8 +127,6 @@ def get_privacy_telemetry(metrics_file: Path = C.METRICS_FILE) -> dict:
 
 
 def _tenseal_available() -> bool:
-    try:
-        import tenseal  # noqa: F401
-        return True
-    except ImportError:
-        return False
+    # Never import TenSEAL in this process (see he.py): just check it is installed.
+    import importlib.util
+    return importlib.util.find_spec("tenseal") is not None

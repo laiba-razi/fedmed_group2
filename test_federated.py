@@ -106,7 +106,7 @@ class TestFedMed(unittest.TestCase):
         agg, _ = strat.aggregate_fit(1, results, [])
         cipher = parameters_to_ndarrays(agg)
         with self.assertRaises(Exception):           # public context only: decryption must fail
-            he.ts.ckks_vector_from(strat.he_ctx, cipher[0].tobytes()).decrypt()
+            he.try_decrypt(strat.he_ctx, cipher[0])
 
         decrypted = he.decrypt_average(client_ctx, cipher, sum(ns), base)
         expected = [sum(n * c[i].astype(np.float64) for c, n in zip(clients, ns)) / sum(ns) for i in range(len(base))]
@@ -114,6 +114,10 @@ class TestFedMed(unittest.TestCase):
             np.testing.assert_allclose(d, e, atol=1e-5)
         self.assertEqual(strat.params_format, "ckks")
         self.assertEqual(strat.weight_total, float(sum(ns)))
+        # TenSEAL must only ever load in the isolated helper process (he_worker.py), never here,
+        # because its bundled protobuf can clash with native libraries the ML stack loads.
+        import sys
+        self.assertNotIn("tenseal", sys.modules)
 
 
 class TestMutualTLS(unittest.TestCase):

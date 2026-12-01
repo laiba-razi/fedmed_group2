@@ -15,10 +15,25 @@ Protocol (one round):
 Because the weighting by n_k happens before encryption, the server only needs
 ciphertext + ciphertext (no multiplication), so a small modulus chain is enough
 ([60, 40, 60] bits, 128-bit security at N = 8192).
+
+Process isolation: TenSEAL is never imported in the training/server process. All
+CKKS operations run in a helper interpreter that loads only TenSEAL + NumPy
+(he_worker.py), because TenSEAL's bundled protobuf can clash with native
+libraries the ML stack loads (seen on Kaggle as "ValueError: failed to save proto").
+A "context" here is a handle (the path of the serialized context file); the
+secret key itself only ever lives in hospital-side files and helper processes.
 """
 
 from __future__ import annotations
 
+import atexit
+import importlib.util
+import os
+import pickle
+import struct
+import subprocess
+import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,15 +41,9 @@ from typing import List, Sequence, Tuple
 
 import numpy as np
 
-try:
-    import tenseal as ts
-    TENSEAL_AVAILABLE = True
-except ImportError:  # pragma: no cover
-    ts = None
-    TENSEAL_AVAILABLE = False
-
 from backend.federated import config as C
 
+TENSEAL_AVAILABLE = importlib.util.find_spec("tenseal") is not None
 SECRET_CONTEXT_FILE = "ckks_secret.context"   # hospitals only
 PUBLIC_CONTEXT_FILE = "ckks_public.context"   # server
 
@@ -44,17 +53,68 @@ def _require_tenseal():
         raise RuntimeError("TenSEAL is not installed: `pip install tenseal` (wheels for Python 3.10-3.13).")
 
 
+# ------------------------------------------------------------------ helper process
+class _HEWorker:
+    """One long-lived TenSEAL helper per process, spoken to over stdin/stdout pipes."""
+
+    def __init__(self):
+        _require_tenseal()
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(C.PROJECT_ROOT) + os.pathsep + env.get("PYTHONPATH", "")
+        self.proc = subprocess.Popen(
+            [sys.executable, "-c", "from backend.federated.he_worker import serve; serve()"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=str(C.PROJECT_ROOT), env=env,
+        )
+        self.lock = threading.Lock()
+
+    def call(self, op: str, *args):
+        blob = pickle.dumps((op, args), protocol=pickle.HIGHEST_PROTOCOL)
+        with self.lock:
+            try:
+                self.proc.stdin.write(struct.pack("<Q", len(blob)))
+                self.proc.stdin.write(blob)
+                self.proc.stdin.flush()
+                header = self.proc.stdout.read(8)
+                if len(header) < 8:
+                    raise EOFError
+                body = self.proc.stdout.read(struct.unpack("<Q", header)[0])
+            except (BrokenPipeError, EOFError):
+                raise RuntimeError(f"TenSEAL helper process exited (code {self.proc.poll()}); see its stderr above.")
+        status, result = pickle.loads(body)
+        if status != "ok":
+            raise RuntimeError(f"TenSEAL {op} failed: {result}")
+        return result
+
+    def close(self):
+        if self.proc.poll() is None:
+            self.proc.stdin.close()
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+
+
+_worker = None
+_worker_lock = threading.Lock()
+
+
+def _call(op: str, *args):
+    global _worker
+    with _worker_lock:
+        if _worker is None or _worker.proc.poll() is not None:
+            _worker = _HEWorker()
+            atexit.register(_worker.close)
+    return _worker.call(op, *args)
+
+
 # ------------------------------------------------------------------ keys
-def create_context(
-    poly_modulus_degree: int = C.HE_POLY_MODULUS_DEGREE,
-    coeff_mod_bit_sizes: Sequence[int] = tuple(C.HE_COEFF_MOD_BIT_SIZES),
-    scale_bits: int = C.HE_GLOBAL_SCALE_BITS,
-):
-    _require_tenseal()
-    ctx = ts.context(ts.SCHEME_TYPE.CKKS, poly_modulus_degree=poly_modulus_degree,
-                     coeff_mod_bit_sizes=list(coeff_mod_bit_sizes))
-    ctx.global_scale = 2 ** scale_bits
-    return ctx
+@dataclass(frozen=True)
+class CKKSContext:
+    """Handle to a serialized CKKS context file (secret = hospital side, public = server side)."""
+    path: str
+
+    def has_secret_key(self) -> bool:
+        return bool(_call("has_secret_key", self.path))
 
 
 def generate_keys(keys_dir: Path = C.KEYS_DIR, overwrite: bool = False) -> Tuple[Path, Path]:
@@ -64,23 +124,24 @@ def generate_keys(keys_dir: Path = C.KEYS_DIR, overwrite: bool = False) -> Tuple
     secret_path, public_path = keys_dir / SECRET_CONTEXT_FILE, keys_dir / PUBLIC_CONTEXT_FILE
     if secret_path.exists() and public_path.exists() and not overwrite:
         return secret_path, public_path
-    ctx = create_context()
-    secret_path.write_bytes(ctx.serialize(save_secret_key=True))
-    ctx.make_context_public()                      # drops the secret key
-    public_path.write_bytes(ctx.serialize())
+    _call("generate_keys", str(secret_path), str(public_path), C.HE_POLY_MODULUS_DEGREE,
+          list(C.HE_COEFF_MOD_BIT_SIZES), C.HE_GLOBAL_SCALE_BITS)
     return secret_path, public_path
 
 
-def load_context(path: Path):
+def load_context(path: Path) -> CKKSContext:
     _require_tenseal()
-    return ts.context_from(Path(path).read_bytes())
+    path = Path(path)
+    if not path.exists():
+        raise FileNotFoundError(f"CKKS context not found: {path} (run generate_keys first)")
+    return CKKSContext(str(path))
 
 
-def load_client_context(keys_dir: Path = C.KEYS_DIR):
+def load_client_context(keys_dir: Path = C.KEYS_DIR) -> CKKSContext:
     return load_context(Path(keys_dir) / SECRET_CONTEXT_FILE)
 
 
-def load_server_context(keys_dir: Path = C.KEYS_DIR):
+def load_server_context(keys_dir: Path = C.KEYS_DIR) -> CKKSContext:
     ctx = load_context(Path(keys_dir) / PUBLIC_CONTEXT_FILE)
     if ctx.has_secret_key():
         raise RuntimeError("Server context must not contain the CKKS secret key.")
@@ -124,20 +185,21 @@ def unflatten(flat: np.ndarray, templates: Sequence[np.ndarray]) -> List[np.ndar
     return out
 
 
-def _slots(ctx) -> int:
+def _slots() -> int:
     """CKKS packs poly_modulus_degree / 2 real values into one ciphertext."""
     return C.HE_POLY_MODULUS_DEGREE // 2
 
 
-def encrypt_weighted(ctx, arrays: Sequence[np.ndarray], weight: float) -> Tuple[List[np.ndarray], EncryptionStats]:
+def _to_bytes(parts: Sequence[np.ndarray]) -> List[bytes]:
+    return [p.tobytes() if isinstance(p, np.ndarray) else bytes(p) for p in parts]
+
+
+def encrypt_weighted(ctx: CKKSContext, arrays: Sequence[np.ndarray], weight: float) -> Tuple[List[np.ndarray], EncryptionStats]:
     """Return Enc(weight * w) as a list of uint8 arrays (one serialized ciphertext each)."""
     t0 = time.time()
     flat = flatten(arrays) * float(weight)
-    slots = _slots(ctx)
-    payload = []
-    for start in range(0, flat.size, slots):
-        vec = ts.ckks_vector(ctx, flat[start:start + slots].tolist())
-        payload.append(np.frombuffer(vec.serialize(), dtype=np.uint8))
+    blobs = _call("encrypt", ctx.path, flat, _slots())
+    payload = [np.frombuffer(b, dtype=np.uint8) for b in blobs]
     stats = EncryptionStats(
         num_values=int(flat.size),
         num_ciphertexts=len(payload),
@@ -148,29 +210,28 @@ def encrypt_weighted(ctx, arrays: Sequence[np.ndarray], weight: float) -> Tuple[
     return payload, stats
 
 
-def aggregate_ciphertexts(public_ctx, client_payloads: Sequence[Sequence[np.ndarray]]) -> Tuple[List[np.ndarray], float]:
+def aggregate_ciphertexts(public_ctx: CKKSContext, client_payloads: Sequence[Sequence[np.ndarray]]) -> Tuple[List[np.ndarray], float]:
     """Server side: slot-wise homomorphic sum of every client's ciphertexts (no decryption)."""
     t0 = time.time()
-    lengths = {len(p) for p in client_payloads}
-    if len(lengths) != 1:
-        raise ValueError(f"Clients sent different numbers of ciphertexts: {sorted(lengths)}")
-    summed = []
-    for parts in zip(*client_payloads):
-        acc = ts.ckks_vector_from(public_ctx, parts[0].tobytes())
-        for part in parts[1:]:
-            acc += ts.ckks_vector_from(public_ctx, part.tobytes())
-        summed.append(np.frombuffer(acc.serialize(), dtype=np.uint8))
-    return summed, time.time() - t0
+    summed = _call("aggregate", public_ctx.path, [_to_bytes(p) for p in client_payloads])
+    return [np.frombuffer(b, dtype=np.uint8) for b in summed], time.time() - t0
 
 
-def decrypt_average(ctx, payload: Sequence[np.ndarray], total_weight: float,
+def decrypt_average(ctx: CKKSContext, payload: Sequence[np.ndarray], total_weight: float,
                     templates: Sequence[np.ndarray]) -> List[np.ndarray]:
     """Hospital side: decrypt Σ n_k w_k and divide by N = Σ n_k."""
     if total_weight <= 0:
         raise ValueError("total_weight must be positive")
     n_values = int(sum(np.prod(t.shape) for t in templates))
-    values = []
-    for part in payload:
-        values.extend(ts.ckks_vector_from(ctx, part.tobytes()).decrypt())
-    flat = np.asarray(values[:n_values], dtype=np.float64) / float(total_weight)
+    flat = _call("decrypt", ctx.path, _to_bytes(payload), n_values) / float(total_weight)
     return unflatten(flat, templates)
+
+
+def try_decrypt(ctx: CKKSContext, part: np.ndarray) -> np.ndarray:
+    """Decrypt one ciphertext with `ctx`. Raises if the context holds no secret key."""
+    return _call("decrypt", ctx.path, _to_bytes([part]), _slots())
+
+
+def encrypt_sample(ctx: CKKSContext, values: Sequence[float]) -> bytes:
+    """Encrypt a few values (for showing a real ciphertext in the audit page)."""
+    return _call("encrypt", ctx.path, np.asarray(values, dtype=np.float64), _slots())[0]
