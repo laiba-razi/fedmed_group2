@@ -8,7 +8,7 @@ JSON log you can quote: the federated runs to `logs/<name>.json`, the baseline t
 ## 1. Environment
 
 - GPU: one T4 (16 GB) or P100 is enough. All 3 hospital processes share it.
-- Python 3.10–3.12 (TenSEAL has no wheels for newer versions).
+- Python 3.10–3.13 (TenSEAL 0.3.18 has wheels up to 3.13; Kaggle currently runs 3.13).
 
 ```bash
 git clone <your fork of fedmed_group2> && cd fedmed_group2

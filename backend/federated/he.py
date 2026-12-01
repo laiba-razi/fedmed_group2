@@ -41,7 +41,7 @@ PUBLIC_CONTEXT_FILE = "ckks_public.context"   # server
 
 def _require_tenseal():
     if not TENSEAL_AVAILABLE:
-        raise RuntimeError("TenSEAL is not installed: `pip install tenseal` (needs Python <= 3.12).")
+        raise RuntimeError("TenSEAL is not installed: `pip install tenseal` (wheels for Python 3.10-3.13).")
 
 
 # ------------------------------------------------------------------ keys

@@ -114,7 +114,7 @@ graph TD
 
 ### 1. Setup
 ```bash
-python -m venv .venv && source .venv/bin/activate     # Python 3.10–3.12 (TenSEAL)
+python -m venv .venv && source .venv/bin/activate     # Python 3.10–3.13 (TenSEAL wheels)
 pip install -r requirements.txt
 backend/privacy/generate_certs.sh 3                    # CA, server cert, hospital1..3 client certs
 export FEDMED_DATASET_ROOT=/path/to/BraTS2023-GLI      # folder of BraTS-GLI-xxxxx-xxx/ case folders

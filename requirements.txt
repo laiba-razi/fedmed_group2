@@ -6,7 +6,7 @@ nibabel>=5.1.0
 numpy>=1.24.0
 
 # Privacy & security
-tenseal>=0.3.14        # CKKS homomorphic encryption (Python <= 3.12)
+tenseal>=0.3.18        # CKKS homomorphic encryption (wheels for Python 3.10-3.13)
 opacus>=1.5            # DP-SGD + RDP accountant
 cryptography>=41       # reads certificate details for the audit page
 grpcio>=1.60
